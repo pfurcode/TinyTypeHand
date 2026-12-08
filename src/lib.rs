@@ -8,6 +8,7 @@ pub mod platform;
 pub mod pointer_style;
 pub mod preferences;
 pub mod renderer;
+pub mod scene;
 pub mod tray;
 pub mod typewriter;
 pub mod ui;

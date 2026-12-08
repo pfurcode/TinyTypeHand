@@ -1,7 +1,10 @@
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shortcut {
@@ -286,6 +289,72 @@ impl TapSoundChoice {
 pub const POINTER_SIZE_MIN: f32 = 0.08;
 pub const POINTER_SIZE_MAX: f32 = 0.20;
 pub const MAX_PINNED: usize = 8;
+pub const SPOTLIGHT_RADIUS_MIN: f32 = 80.0;
+pub const SPOTLIGHT_RADIUS_MAX: f32 = 420.0;
+pub const SPOTLIGHT_DIM_MIN: f32 = 0.15;
+pub const SPOTLIGHT_DIM_MAX: f32 = 0.85;
+pub const FADE_SECONDS_MIN: f64 = 0.5;
+pub const FADE_SECONDS_MAX: f64 = 60.0;
+pub const MAX_QUICK_PHRASES: usize = 32;
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn sanitize_fade_seconds(value: f64, default: f64) -> f64 {
+    if !value.is_finite() || value < 0.0 {
+        default
+    } else if value == 0.0 {
+        0.0
+    } else {
+        value.clamp(FADE_SECONDS_MIN, FADE_SECONDS_MAX)
+    }
+}
+
+fn sanitize_string_list(items: Vec<String>, max_len: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len().min(max_len));
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= max_len {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn default_keep_annotations_on_hide() -> bool {
+    true
+}
+
+fn default_spotlight_radius() -> f32 {
+    180.0
+}
+
+fn default_spotlight_dim_opacity() -> f32 {
+    0.55
+}
+
+pub fn default_quick_phrases() -> Vec<String> {
+    vec![
+        "TODO".into(),
+        "LOOK HERE ↓".into(),
+        "IMPORTANT".into(),
+        "Q&A".into(),
+    ]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -307,6 +376,24 @@ pub struct Preferences {
     pub pinned_styles: Vec<String>,
     pub selected_style: String,
     pub first_run_hint_shown: bool,
+    #[serde(default)]
+    pub tutorial_seen: bool,
+    #[serde(default)]
+    pub hold_annotations: bool,
+    #[serde(default = "default_keep_annotations_on_hide")]
+    pub keep_annotations_on_hide: bool,
+    #[serde(default)]
+    pub spotlight_enabled: bool,
+    #[serde(default = "default_spotlight_radius")]
+    pub spotlight_radius: f32,
+    #[serde(default = "default_spotlight_dim_opacity")]
+    pub spotlight_dim_opacity: f32,
+    #[serde(default)]
+    pub highlighter_mode: bool,
+    #[serde(default = "default_quick_phrases")]
+    pub quick_phrases: Vec<String>,
+    #[serde(default)]
+    pub opposite_side_stick: bool,
 }
 
 impl Default for Preferences {
@@ -336,6 +423,15 @@ impl Default for Preferences {
             ],
             selected_style: "lavender".into(),
             first_run_hint_shown: false,
+            tutorial_seen: false,
+            hold_annotations: false,
+            keep_annotations_on_hide: default_keep_annotations_on_hide(),
+            spotlight_enabled: false,
+            spotlight_radius: default_spotlight_radius(),
+            spotlight_dim_opacity: default_spotlight_dim_opacity(),
+            highlighter_mode: false,
+            quick_phrases: default_quick_phrases(),
+            opposite_side_stick: false,
         }
     }
 }
@@ -357,31 +453,138 @@ impl Preferences {
         }
     }
 
+    /// Clamps numeric values, rejects NaN/infinity, and restores safe defaults for empty fields.
+    pub fn sanitize(&mut self) {
+        let defaults = Self::default();
+        self.pointer_size = sanitize_f32(
+            self.pointer_size,
+            defaults.pointer_size,
+            POINTER_SIZE_MIN,
+            POINTER_SIZE_MAX,
+        );
+        self.spotlight_radius = sanitize_f32(
+            self.spotlight_radius,
+            defaults.spotlight_radius,
+            SPOTLIGHT_RADIUS_MIN,
+            SPOTLIGHT_RADIUS_MAX,
+        );
+        self.spotlight_dim_opacity = sanitize_f32(
+            self.spotlight_dim_opacity,
+            defaults.spotlight_dim_opacity,
+            SPOTLIGHT_DIM_MIN,
+            SPOTLIGHT_DIM_MAX,
+        );
+        self.fade_seconds = sanitize_fade_seconds(self.fade_seconds, defaults.fade_seconds);
+
+        let selected = self.selected_style.trim();
+        if selected.is_empty() {
+            self.selected_style = defaults.selected_style;
+        } else if selected.len() != self.selected_style.len() {
+            self.selected_style = selected.to_string();
+        }
+
+        self.pinned_styles =
+            sanitize_string_list(std::mem::take(&mut self.pinned_styles), MAX_PINNED);
+        if self.pinned_styles.is_empty() {
+            self.pinned_styles = defaults.pinned_styles;
+        }
+
+        self.quick_phrases =
+            sanitize_string_list(std::mem::take(&mut self.quick_phrases), MAX_QUICK_PHRASES);
+
+        if self.toggle_shortcut.key.trim().is_empty() {
+            self.toggle_shortcut = Shortcut::toggle_default();
+        } else {
+            self.toggle_shortcut.key = self.toggle_shortcut.key.trim().to_string();
+        }
+        if self.clear_shortcut.key.trim().is_empty() {
+            self.clear_shortcut = Shortcut::clear_default();
+        } else {
+            self.clear_shortcut.key = self.clear_shortcut.key.trim().to_string();
+        }
+    }
+
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(data) = fs::read_to_string(&path) {
-            if let Ok(mut prefs) = serde_json::from_str::<Self>(&data) {
-                prefs.pointer_size = prefs.pointer_size.clamp(POINTER_SIZE_MIN, POINTER_SIZE_MAX);
-                if prefs.pinned_styles.is_empty() {
-                    prefs.pinned_styles = Self::default().pinned_styles;
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(data) => match serde_json::from_str::<Self>(&data) {
+                Ok(mut prefs) => {
+                    prefs.sanitize();
+                    prefs
                 }
-                return prefs;
+                Err(e) => {
+                    log::warn!(
+                        "Failed to parse preferences at {}: {e}; using defaults",
+                        path.display()
+                    );
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                log::warn!(
+                    "Failed to read preferences at {}: {e}; using defaults",
+                    path.display()
+                );
+                Self::default()
             }
         }
-        Self::default()
     }
 
     pub fn save(&self) {
         let path = Self::config_path();
+        if let Err(e) = self.save_to_path(&path) {
+            log::warn!("Failed to save preferences to {}: {e}", path.display());
+        }
+    }
+
+    /// Atomically writes sanitized preferences to `path` via a unique temp file + sync + rename.
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let json = serde_json::to_string_pretty(&sanitized)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preferences.json");
+        let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        if let Err(e) = fs::rename(&tmp, path) {
+            #[cfg(windows)]
+            {
+                // On Windows, `rename` can fail if destination exists; remove and retry once.
+                if path.exists() && fs::remove_file(path).is_ok() && fs::rename(&tmp, path).is_ok()
+                {
+                    return Ok(());
+                }
             }
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
+
+        Ok(())
     }
 
     pub fn sound_enabled_for(&self, style_id: &str) -> bool {
@@ -411,16 +614,189 @@ impl Preferences {
 mod tests {
     use super::*;
 
+    fn temp_prefs_path(label: &str) -> PathBuf {
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("tinytypehand_prefs_test_{}_{}_{}", label, std::process::id(), seq))
+            .join("preferences.json")
+    }
+
     #[test]
     fn preferences_roundtrip_json() {
-        let mut prefs = Preferences::default();
-        prefs.pointer_size = 0.16;
-        prefs.ink_choice = InkChoice::Blue;
-        prefs.tap_sound = TapSoundChoice::Coin;
+        let prefs = Preferences {
+            pointer_size: 0.16,
+            ink_choice: InkChoice::Blue,
+            tap_sound: TapSoundChoice::Coin,
+            hold_annotations: true,
+            keep_annotations_on_hide: false,
+            spotlight_enabled: true,
+            spotlight_radius: 240.0,
+            spotlight_dim_opacity: 0.7,
+            highlighter_mode: true,
+            quick_phrases: vec!["CHECK THIS".into(), "DONE".into()],
+            opposite_side_stick: true,
+            ..Preferences::default()
+        };
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: Preferences = serde_json::from_str(&json).unwrap();
         assert!((parsed.pointer_size - 0.16).abs() < 1e-6);
         assert_eq!(parsed.ink_choice, InkChoice::Blue);
         assert_eq!(parsed.tap_sound, TapSoundChoice::Coin);
+        assert!(parsed.hold_annotations);
+        assert!(!parsed.keep_annotations_on_hide);
+        assert!(parsed.spotlight_enabled);
+        assert!((parsed.spotlight_radius - 240.0).abs() < 1e-6);
+        assert!((parsed.spotlight_dim_opacity - 0.7).abs() < 1e-6);
+        assert!(parsed.highlighter_mode);
+        assert_eq!(parsed.quick_phrases, vec!["CHECK THIS", "DONE"]);
+        assert!(parsed.opposite_side_stick);
+    }
+
+    #[test]
+    fn preferences_legacy_json_defaults() {
+        let legacy = r#"{"pointer_size": 0.15, "selected_style": "robot"}"#;
+        let parsed: Preferences = serde_json::from_str(legacy).unwrap();
+        assert!((parsed.pointer_size - 0.15).abs() < 1e-6);
+        assert_eq!(parsed.selected_style, "robot");
+        assert!(!parsed.hold_annotations);
+        assert!(parsed.keep_annotations_on_hide);
+        assert!(!parsed.spotlight_enabled);
+        assert!((parsed.spotlight_radius - 180.0).abs() < 1e-6);
+        assert!((parsed.spotlight_dim_opacity - 0.55).abs() < 1e-6);
+        assert!(!parsed.highlighter_mode);
+        assert_eq!(parsed.quick_phrases, default_quick_phrases());
+        assert!(!parsed.opposite_side_stick);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_and_non_finite_values() {
+        let defaults = Preferences::default();
+        let mut prefs = Preferences {
+            pointer_size: f32::NAN,
+            spotlight_radius: f32::INFINITY,
+            spotlight_dim_opacity: f32::NEG_INFINITY,
+            fade_seconds: f64::NAN,
+            selected_style: "   ".into(),
+            pinned_styles: vec!["".into(), "  ".into()],
+            quick_phrases: vec!["  TODO ".into(), "".into(), "TODO".into(), "DONE".into()],
+            toggle_shortcut: Shortcut {
+                key: " ".into(),
+                ..Shortcut::toggle_default()
+            },
+            clear_shortcut: Shortcut {
+                key: "".into(),
+                ..Shortcut::clear_default()
+            },
+            ..Preferences::default()
+        };
+        prefs.sanitize();
+
+        assert!((prefs.pointer_size - defaults.pointer_size).abs() < 1e-6);
+        assert!((prefs.spotlight_radius - defaults.spotlight_radius).abs() < 1e-6);
+        assert!((prefs.spotlight_dim_opacity - defaults.spotlight_dim_opacity).abs() < 1e-6);
+        assert!((prefs.fade_seconds - defaults.fade_seconds).abs() < 1e-6);
+        assert_eq!(prefs.selected_style, defaults.selected_style);
+        assert_eq!(prefs.pinned_styles, defaults.pinned_styles);
+        assert_eq!(prefs.quick_phrases, vec!["TODO", "DONE"]);
+        assert_eq!(prefs.toggle_shortcut, Shortcut::toggle_default());
+        assert_eq!(prefs.clear_shortcut, Shortcut::clear_default());
+
+        // Test clamping finite extreme values + preserving fade_seconds == 0.0.
+        prefs.pointer_size = 9.0;
+        prefs.spotlight_radius = 5.0;
+        prefs.spotlight_dim_opacity = 5.0;
+        prefs.fade_seconds = 0.0;
+        prefs.pinned_styles = (0..20).map(|i| format!("style{i}")).collect();
+        prefs.sanitize();
+        assert!((prefs.pointer_size - POINTER_SIZE_MAX).abs() < 1e-6);
+        assert!((prefs.spotlight_radius - SPOTLIGHT_RADIUS_MIN).abs() < 1e-6);
+        assert!((prefs.spotlight_dim_opacity - SPOTLIGHT_DIM_MAX).abs() < 1e-6);
+        assert_eq!(prefs.fade_seconds, 0.0);
+        assert_eq!(prefs.pinned_styles.len(), MAX_PINNED);
+
+        // Positive tiny/huge fade_seconds clamp to [FADE_SECONDS_MIN, FADE_SECONDS_MAX]; negative resets.
+        prefs.fade_seconds = 0.01;
+        prefs.sanitize();
+        assert!((prefs.fade_seconds - FADE_SECONDS_MIN).abs() < 1e-6);
+        prefs.fade_seconds = 9999.0;
+        prefs.sanitize();
+        assert!((prefs.fade_seconds - FADE_SECONDS_MAX).abs() < 1e-6);
+        prefs.fade_seconds = -2.0;
+        prefs.sanitize();
+        assert!((prefs.fade_seconds - defaults.fade_seconds).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_from_path_falls_back_on_corrupted_or_missing_json() {
+        let path = temp_prefs_path("corrupt");
+        let dir = path.parent().unwrap().to_path_buf();
+
+        // Missing file -> defaults.
+        let missing = Preferences::load_from_path(&path);
+        assert_eq!(missing.selected_style, Preferences::default().selected_style);
+
+        // Corrupted JSON -> defaults without panicking.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{ not valid json !!!").unwrap();
+        let corrupt = Preferences::load_from_path(&path);
+        assert_eq!(corrupt.selected_style, Preferences::default().selected_style);
+        assert!((corrupt.pointer_size - Preferences::default().pointer_size).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_and_load_roundtrip_leaves_no_temp_files() {
+        let path = temp_prefs_path("atomic");
+        let dir = path.parent().unwrap().to_path_buf();
+
+        let prefs = Preferences {
+            pointer_size: 99.0, // should be sanitized on save
+            selected_style: " robot ".into(),
+            fade_seconds: 12.5,
+            spotlight_enabled: true,
+            spotlight_radius: 300.0,
+            ..Preferences::default()
+        };
+        prefs.save_to_path(&path).unwrap();
+
+        // Overwrite existing file atomically.
+        let prefs2 = Preferences {
+            selected_style: "coral".into(),
+            fade_seconds: 0.0,
+            ..prefs
+        };
+        prefs2.save_to_path(&path).unwrap();
+
+        let loaded = Preferences::load_from_path(&path);
+        assert!((loaded.pointer_size - POINTER_SIZE_MAX).abs() < 1e-6);
+        assert_eq!(loaded.selected_style, "coral");
+        assert_eq!(loaded.fade_seconds, 0.0);
+        assert!(loaded.spotlight_enabled);
+        assert!((loaded.spotlight_radius - 300.0).abs() < 1e-6);
+
+        // Ensure no stray `.tmp` files remain.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["preferences.json"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_preserves_first_run_hint() {
+        let mut prefs = Preferences {
+            first_run_hint_shown: true,
+            selected_style: "robot".into(),
+            hold_annotations: true,
+            ..Preferences::default()
+        };
+        prefs.reset();
+        assert!(prefs.first_run_hint_shown);
+        assert_eq!(prefs.selected_style, "lavender");
+        assert!(!prefs.hold_annotations);
     }
 }

@@ -1,10 +1,73 @@
 use crate::pointer_style::HandMetrics;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const MIN_ROD_FRAC: f32 = 0.05;
 const GRIP_LEAN_FRAC: f32 = 0.30;
 const GRIP_DEPTH_FRAC: f32 = 0.12;
-const GRIP_FOLLOW: f32 = 0.08;
 const LIFT_FRAC: f32 = 0.06;
+
+/// Exponential follow rates (1/s) — frame-rate independent across 60/120/240/360 Hz.
+const LAMBDA_GRIP_X: f32 = 10.0;
+const LAMBDA_RADIUS: f32 = 12.0;
+const LAMBDA_PRESS: f32 = 23.8;
+/// Critically-damped angular spring frequency (rad/s) for silky opposite-side stick sweeps.
+const FLIP_SPRING_OMEGA: f32 = 13.5;
+
+/// Hysteresis thresholds (fraction of screen height) for flipping the stick to the top edge.
+const FLIP_DOWN_THRESHOLD: f32 = 0.60;
+const FLIP_UP_THRESHOLD: f32 = 0.44;
+
+const DEFAULT_DT: f32 = 1.0 / 120.0;
+
+#[inline]
+fn wrap_pi(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+#[inline]
+fn sanitize_dt(dt_secs: f32) -> f32 {
+    if dt_secs.is_nan() {
+        DEFAULT_DT
+    } else if dt_secs.is_infinite() {
+        if dt_secs.is_sign_positive() {
+            0.05
+        } else {
+            0.0005
+        }
+    } else {
+        dt_secs.clamp(0.0005, 0.05)
+    }
+}
+
+#[inline]
+fn sanitize_dim(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.max(1.0)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_coord(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_hand_frac(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.02, 1.0)
+    } else {
+        0.13
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct HandPose {
@@ -65,8 +128,18 @@ pub struct LaserPose {
 pub struct ArmPhysics {
     pub held: bool,
     press_amount: f32,
+    /// Standard mode smooth horizontal grip position.
     grip_x: Option<f32>,
     grip_target: Option<f32>,
+    /// Opposite-side stick mode state (polar coordinates around cursor for singularity-free arcs).
+    flipped: bool,
+    grip_angle: Option<f32>,
+    grip_angle_vel: f32,
+    grip_angle_target: Option<f32>,
+    grip_radius: Option<f32>,
+    grip_radius_target: Option<f32>,
+    /// Last observed logical screen dimensions, used to avoid cross-monitor whips on screen resize/switch.
+    last_screen: Option<(f32, f32)>,
 }
 
 impl ArmPhysics {
@@ -82,7 +155,12 @@ impl ArmPhysics {
     /// Brief unheld tap impulse (used when striking a typewriter key).
     pub fn micro_tap(&mut self) {
         if !self.held {
-            self.press_amount = self.press_amount.max(0.62);
+            let cur = if self.press_amount.is_finite() {
+                self.press_amount
+            } else {
+                0.0
+            };
+            self.press_amount = cur.max(0.62);
         }
     }
 
@@ -90,47 +168,112 @@ impl ArmPhysics {
         self.held = false;
     }
 
+    /// Clears spatial grip tracking when switching monitors while preserving press state.
+    pub fn notify_screen_changed(&mut self) {
+        self.grip_x = None;
+        self.grip_target = None;
+        self.flipped = false;
+        self.grip_angle = None;
+        self.grip_angle_vel = 0.0;
+        self.grip_angle_target = None;
+        self.grip_radius = None;
+        self.grip_radius_target = None;
+        self.last_screen = None;
+    }
+
     pub fn reset(&mut self) {
         self.held = false;
         self.press_amount = 0.0;
-        self.grip_x = None;
-        self.grip_target = None;
+        self.notify_screen_changed();
+    }
+
+    fn clear_polar_state(&mut self) {
+        self.flipped = false;
+        self.grip_angle = None;
+        self.grip_angle_vel = 0.0;
+        self.grip_angle_target = None;
+        self.grip_radius = None;
+        self.grip_radius_target = None;
+    }
+
+    fn check_screen_change(&mut self, screen_w: f32, screen_h: f32) {
+        if let Some((pw, ph)) = self.last_screen {
+            if (screen_w - pw).abs() > 1.0 || (screen_h - ph).abs() > 1.0 {
+                self.notify_screen_changed();
+            }
+        }
+        self.last_screen = Some((screen_w, screen_h));
     }
 
     pub fn is_settling(&self) -> bool {
-        if self.press_amount > 0.002 {
+        let press_target = if self.held { 1.0 } else { 0.0 };
+        if (self.press_amount - press_target).abs() > 0.002 {
             return true;
         }
         if let (Some(gx), Some(target)) = (self.grip_x, self.grip_target) {
-            return (target - gx).abs() > 0.5;
+            if (target - gx).abs() > 0.15 {
+                return true;
+            }
+        }
+        if let (Some(ang), Some(t_ang)) = (self.grip_angle, self.grip_angle_target) {
+            if wrap_pi(ang - t_ang).abs() > 0.0015 || self.grip_angle_vel.abs() > 0.01 {
+                return true;
+            }
+        }
+        if let (Some(r), Some(t_r)) = (self.grip_radius, self.grip_radius_target) {
+            if (t_r - r).abs() > 0.15 {
+                return true;
+            }
         }
         false
     }
 
-    /// Advances smooth grip follow and press decay for one frame (normalized to 120Hz or dt).
-    pub fn step_state(&mut self, cursor_x: f32, screen_w: f32, dt_secs: f32) -> f32 {
-        let target_x = (cursor_x + GRIP_LEAN_FRAC * screen_w)
-            .clamp(screen_w * 0.15, screen_w * 1.05);
-        // Scale per-frame exponential smoothing to match TinyHand's 120Hz reference rate.
-        let frames = (dt_secs * 120.0).clamp(0.1, 4.0);
-        let follow = 1.0 - (1.0 - GRIP_FOLLOW).powf(frames);
-        let gx = match self.grip_x {
-            Some(prev) => prev + (target_x - prev) * follow,
-            None => target_x,
-        };
-        self.grip_x = Some(gx);
-        self.grip_target = Some(target_x);
-
+    fn step_press(&mut self, dt_secs: f32) {
+        if !self.press_amount.is_finite() {
+            self.press_amount = if self.held { 1.0 } else { 0.0 };
+        }
         if !self.held {
-            let decay = 1.0 - (1.0 - 0.18_f32).powf(frames);
+            let decay = 1.0 - (-LAMBDA_PRESS * dt_secs).exp();
             self.press_amount += (0.0 - self.press_amount) * decay;
             if self.press_amount < 0.0005 {
                 self.press_amount = 0.0;
             }
+        } else {
+            self.press_amount = self.press_amount.clamp(0.0, 1.0);
         }
+    }
+
+    /// Advances smooth grip follow and press decay for one frame (frame-rate independent).
+    pub fn step_state(&mut self, cursor_x: f32, screen_w: f32, dt_secs: f32) -> f32 {
+        let dt = sanitize_dt(dt_secs);
+        let screen_w = sanitize_dim(screen_w, 1440.0);
+        let cursor_x = sanitize_coord(cursor_x, screen_w * 0.5);
+        // Clear any leftover opposite-side-stick polar state so is_settling stays accurate.
+        self.clear_polar_state();
+        if let Some((pw, _)) = self.last_screen {
+            if (screen_w - pw).abs() > 1.0 {
+                self.grip_x = None;
+                self.grip_target = None;
+            }
+        }
+
+        let target_x = (cursor_x + GRIP_LEAN_FRAC * screen_w)
+            .clamp(screen_w * 0.15, screen_w * 1.05);
+        let follow = 1.0 - (-LAMBDA_GRIP_X * dt).exp();
+        let mut gx = match self.grip_x.filter(|v| v.is_finite()) {
+            Some(prev) => prev + (target_x - prev) * follow,
+            None => target_x,
+        };
+        if (target_x - gx).abs() < 0.01 {
+            gx = target_x;
+        }
+        self.grip_x = Some(gx);
+        self.grip_target = Some(target_x);
+        self.step_press(dt);
         gx
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_hand_pose(
         &mut self,
         cursor_x: f32,
@@ -139,30 +282,165 @@ impl ArmPhysics {
         screen_h: f32,
         hand_len_frac: f32,
         show_shadow: bool,
+        opposite_side_stick: bool,
         metrics: &HandMetrics,
         dt_secs: f32,
     ) -> HandPose {
-        let gx = self.step_state(cursor_x, screen_w, dt_secs);
-        let grip_y_top = screen_h + GRIP_DEPTH_FRAC * screen_h;
+        let dt = sanitize_dt(dt_secs);
+        let screen_w = sanitize_dim(screen_w, 1440.0);
+        let screen_h = sanitize_dim(screen_h, 900.0);
+        let cursor_x = sanitize_coord(cursor_x, screen_w * 0.5);
+        let cursor_y = sanitize_coord(cursor_y, screen_h * 0.5);
+        let hand_len_frac = sanitize_hand_frac(hand_len_frac);
 
-        let dx = cursor_x - gx;
-        let dy_up = grip_y_top - cursor_y;
-        let reach = dx.hypot(dy_up);
-        let aim_angle = dy_up.atan2(dx);
+        self.check_screen_change(screen_w, screen_h);
+        self.step_press(dt);
 
         let hand_pts = hand_len_frac * screen_h * (1.0 - 0.06 * self.press_amount);
         let denom = (metrics.wrist - metrics.hand_top).max(0.01);
         let s = hand_pts / denom;
-        let width_pts = s * metrics.aspect;
+        let width_pts = (s * metrics.aspect).max(1.0);
         let hand_tip_pts = (metrics.wrist - metrics.tip) * s;
         let tip_off_x = (metrics.tip_x - metrics.rod_x) * width_pts;
+        let min_rod_pts = MIN_ROD_FRAC * screen_h;
+        let min_reach = (hand_tip_pts + min_rod_pts).hypot(tip_off_x);
+
+        let (gx, gy, swing_lift) = if opposite_side_stick {
+            // If transitioning smoothly from standard cartesian mode, seed polar coords from prev grip.
+            if self.grip_angle.is_none() {
+                if let Some(prev_gx) = self.grip_x.filter(|v| v.is_finite()) {
+                    let prev_gy = screen_h + GRIP_DEPTH_FRAC * screen_h;
+                    let seed_dx = prev_gx - cursor_x;
+                    let seed_dy = prev_gy - cursor_y;
+                    let seed_r = seed_dx.hypot(seed_dy);
+                    if seed_r > 1e-3 {
+                        self.grip_angle = Some(seed_dy.atan2(seed_dx));
+                        self.grip_radius = Some(seed_r.max(min_reach));
+                        self.grip_angle_vel = 0.0;
+                    }
+                }
+            }
+            // Clear standard cartesian tracking so is_settling reflects polar state cleanly.
+            self.grip_x = None;
+            self.grip_target = None;
+
+            // Hysteresis prevents chattering when hovering near mid-screen.
+            if !self.flipped && cursor_y > screen_h * FLIP_DOWN_THRESHOLD {
+                self.flipped = true;
+            } else if self.flipped && cursor_y < screen_h * FLIP_UP_THRESHOLD {
+                self.flipped = false;
+            }
+
+            let (target_gx, target_gy) = if self.flipped {
+                // Stick extends from the TOP edge across the screen down to the hand.
+                let across_x = screen_w * 0.5
+                    + (screen_w * 0.5 - cursor_x) * 0.55
+                    + screen_w * 0.12;
+                (
+                    across_x.clamp(screen_w * 0.05, screen_w * 0.95),
+                    -GRIP_DEPTH_FRAC * screen_h,
+                )
+            } else {
+                (
+                    (cursor_x + GRIP_LEAN_FRAC * screen_w)
+                        .clamp(screen_w * 0.15, screen_w * 1.05),
+                    screen_h + GRIP_DEPTH_FRAC * screen_h,
+                )
+            };
+
+            let t_dx = target_gx - cursor_x;
+            let t_dy = target_gy - cursor_y;
+            let raw_dist = t_dx.hypot(t_dy);
+            let target_angle = if raw_dist > 1e-4 {
+                t_dy.atan2(t_dx)
+            } else if self.flipped {
+                -FRAC_PI_2
+            } else {
+                FRAC_PI_2
+            };
+            let target_radius = raw_dist.max(min_reach);
+
+            let (angle, vel) = match self.grip_angle.filter(|v| v.is_finite()) {
+                Some(prev_angle) => {
+                    let prev_vel = if self.grip_angle_vel.is_finite() {
+                        self.grip_angle_vel
+                    } else {
+                        0.0
+                    };
+                    let delta = wrap_pi(prev_angle - target_angle);
+                    let exp = (-FLIP_SPRING_OMEGA * dt).exp();
+                    let temp = (prev_vel + FLIP_SPRING_OMEGA * delta) * dt;
+                    let mut next_vel = (prev_vel - FLIP_SPRING_OMEGA * temp) * exp;
+                    let mut next_angle = wrap_pi(target_angle + (delta + temp) * exp);
+                    if wrap_pi(next_angle - target_angle).abs() < 1e-4 && next_vel.abs() < 1e-3 {
+                        next_angle = target_angle;
+                        next_vel = 0.0;
+                    }
+                    (next_angle, next_vel)
+                }
+                None => (target_angle, 0.0),
+            };
+            self.grip_angle = Some(angle);
+            self.grip_angle_vel = vel;
+            self.grip_angle_target = Some(target_angle);
+
+            let r_follow = 1.0 - (-LAMBDA_RADIUS * dt).exp();
+            let mut radius = match self.grip_radius.filter(|v| v.is_finite()) {
+                Some(prev_r) => (prev_r + (target_radius - prev_r) * r_follow).max(min_reach),
+                None => target_radius,
+            };
+            if (target_radius - radius).abs() < 0.01 {
+                radius = target_radius;
+            }
+            self.grip_radius = Some(radius);
+            self.grip_radius_target = Some(target_radius);
+
+            let (sin_a, cos_a) = angle.sin_cos();
+            let gx = cursor_x + radius * cos_a;
+            let gy = cursor_y + radius * sin_a;
+            let swing_lift = (vel.abs() / FLIP_SPRING_OMEGA).min(1.0) * 0.35;
+            (gx, gy, swing_lift)
+        } else {
+            // Reset polar state if user turned off the option.
+            self.clear_polar_state();
+
+            let target_x = (cursor_x + GRIP_LEAN_FRAC * screen_w)
+                .clamp(screen_w * 0.15, screen_w * 1.05);
+            let follow = 1.0 - (-LAMBDA_GRIP_X * dt).exp();
+            let mut gx = match self.grip_x.filter(|v| v.is_finite()) {
+                Some(prev) => prev + (target_x - prev) * follow,
+                None => target_x,
+            };
+            if (target_x - gx).abs() < 0.01 {
+                gx = target_x;
+            }
+            self.grip_x = Some(gx);
+            self.grip_target = Some(target_x);
+
+            // Guarantee reach >= min_reach even in the extreme bottom-right corner or with
+            // oversized pointers by deepening the off-screen grip anchor below the bottom edge.
+            let base_gy = screen_h + GRIP_DEPTH_FRAC * screen_h;
+            let dx_cur = cursor_x - gx;
+            let min_dy = (min_reach * min_reach - dx_cur * dx_cur).max(0.0).sqrt();
+            let gy = base_gy.max(cursor_y + min_dy.max(1.0));
+            (gx, gy, 0.0)
+        };
+
+        let dx = cursor_x - gx;
+        let dy_up = gy - cursor_y;
+        let reach = dx.hypot(dy_up);
+        let aim_angle = if reach > 1e-4 {
+            dy_up.atan2(dx)
+        } else {
+            FRAC_PI_2
+        };
 
         let along = (reach * reach - tip_off_x * tip_off_x).max(0.0).sqrt();
-        let rod_len = (along - hand_tip_pts).max(MIN_ROD_FRAC * screen_h);
+        let rod_len = (along - hand_tip_pts).max(min_rod_pts);
         let tip_angle = (rod_len + hand_tip_pts).atan2(tip_off_x);
         let rotation = aim_angle - tip_angle;
 
-        let lift = LIFT_FRAC * screen_h * (1.0 - 0.8 * self.press_amount);
+        let lift = LIFT_FRAC * screen_h * (1.0 - 0.8 * self.press_amount) * (1.0 + swing_lift);
         // In screen space (y down), shadow falls right (+0.6 * lift) and down (+lift).
         let shadow_offset_x = lift * 0.6;
         let shadow_offset_y = lift;
@@ -175,7 +453,7 @@ impl ArmPhysics {
 
         HandPose {
             grip_x: gx,
-            grip_y: grip_y_top,
+            grip_y: gy,
             rotation,
             width: width_pts,
             rod_len,
@@ -198,6 +476,12 @@ impl ArmPhysics {
         hand_len_frac: f32,
         dt_secs: f32,
     ) -> LaserPose {
+        let screen_w = sanitize_dim(screen_w, 1440.0);
+        let screen_h = sanitize_dim(screen_h, 900.0);
+        let cursor_x = sanitize_coord(cursor_x, screen_w * 0.5);
+        let cursor_y = sanitize_coord(cursor_y, screen_h * 0.5);
+        let hand_len_frac = sanitize_hand_frac(hand_len_frac);
+
         self.step_state(cursor_x, screen_w, dt_secs);
         let press = self.press_amount;
         let r = (screen_h * 0.0038 * hand_len_frac / 0.13).max(4.0) * (1.0 + 0.2 * press);
@@ -215,9 +499,8 @@ impl ArmPhysics {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hand_tip_lands_on_cursor() {
-        let metrics = HandMetrics {
+    fn test_metrics() -> HandMetrics {
+        HandMetrics {
             aspect: 0.4,
             hand_top: 0.02,
             tip: 0.024,
@@ -227,18 +510,240 @@ mod tests {
             rod_x: 0.50,
             hand_min_x: 0.1,
             hand_max_x: 0.9,
-        };
-        let mut phys = ArmPhysics::new();
-        let (cx, cy) = (720.0, 380.0);
-        let pose = phys.compute_hand_pose(cx, cy, 1440.0, 900.0, 0.13, true, &metrics, 1.0 / 120.0);
+        }
+    }
 
+    fn assert_tip_on_cursor(pose: &HandPose, metrics: &HandMetrics, cx: f32, cy: f32) {
         let denom = metrics.wrist - metrics.hand_top;
         let s = pose.hand_len / denom;
         let tip_off_x = (metrics.tip_x - metrics.rod_x) * pose.width;
         let hand_tip_pts = (metrics.wrist - metrics.tip) * s;
         let (tx, ty) = pose.local_to_screen(tip_off_x, pose.rod_len + hand_tip_pts);
-
         assert!((tx - cx).abs() < 0.1, "tip x {tx} != cursor x {cx}");
         assert!((ty - cy).abs() < 0.1, "tip y {ty} != cursor y {cy}");
+    }
+
+    #[test]
+    fn hand_tip_lands_on_cursor() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        let (cx, cy) = (720.0, 380.0);
+        let pose = phys.compute_hand_pose(
+            cx,
+            cy,
+            1440.0,
+            900.0,
+            0.13,
+            true,
+            false,
+            &metrics,
+            1.0 / 120.0,
+        );
+        assert_tip_on_cursor(&pose, &metrics, cx, cy);
+    }
+
+    #[test]
+    fn opposite_side_stick_flips_to_top_when_pointing_down() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        let (cx, cy) = (1100.0, 780.0);
+        let pose = phys.compute_hand_pose(
+            cx,
+            cy,
+            1440.0,
+            900.0,
+            0.13,
+            true,
+            true,
+            &metrics,
+            1.0 / 120.0,
+        );
+        // Grip should be above the top edge so the stick reaches across the screen from the top.
+        assert!(pose.grip_y < 0.0, "expected top grip_y < 0, got {}", pose.grip_y);
+        assert!(pose.rod_len > 400.0, "expected long across-screen rod, got {}", pose.rod_len);
+        assert_tip_on_cursor(&pose, &metrics, cx, cy);
+    }
+
+    #[test]
+    fn opposite_side_stick_smooth_sweep_never_drops_tip() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        // Start in upper half (bottom grip), then move to lower half (top grip) and step 120Hz frames.
+        let _ = phys.compute_hand_pose(400.0, 220.0, 1440.0, 900.0, 0.13, true, true, &metrics, 1.0 / 120.0);
+        let (cx, cy) = (400.0, 760.0);
+        let mut last_pose = None;
+        for _ in 0..90 {
+            let pose = phys.compute_hand_pose(
+                cx,
+                cy,
+                1440.0,
+                900.0,
+                0.13,
+                true,
+                true,
+                &metrics,
+                1.0 / 120.0,
+            );
+            assert!(pose.rod_len >= MIN_ROD_FRAC * 900.0 - 0.01);
+            assert_tip_on_cursor(&pose, &metrics, cx, cy);
+            last_pose = Some(pose);
+        }
+        let final_pose = last_pose.unwrap();
+        assert!(
+            final_pose.grip_y < 0.0,
+            "expected settled top grip_y < 0, got {}",
+            final_pose.grip_y
+        );
+    }
+
+    #[test]
+    fn sanitizes_nan_inf_and_invalid_dimensions_without_panicking() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+
+        let pose = phys.compute_hand_pose(
+            f32::NAN,
+            f32::INFINITY,
+            -100.0,
+            0.0,
+            f32::NAN,
+            true,
+            true,
+            &metrics,
+            f32::NAN,
+        );
+        assert!(pose.grip_x.is_finite());
+        assert!(pose.grip_y.is_finite());
+        assert!(pose.rotation.is_finite());
+        assert!(pose.rod_len.is_finite() && pose.rod_len > 0.0);
+        assert!(pose.width.is_finite() && pose.width > 0.0);
+
+        // Subsequent valid frame must recover cleanly with zero NaN contamination.
+        let valid = phys.compute_hand_pose(
+            600.0,
+            400.0,
+            1440.0,
+            900.0,
+            0.13,
+            true,
+            false,
+            &metrics,
+            f32::INFINITY,
+        );
+        assert!(valid.rotation.is_finite());
+        assert_tip_on_cursor(&valid, &metrics, 600.0, 400.0);
+
+        let laser = phys.compute_laser_pose(f32::NAN, f32::NEG_INFINITY, 0.0, -50.0, f32::NAN, -1.0);
+        assert!(laser.x.is_finite() && laser.y.is_finite() && laser.radius.is_finite());
+    }
+
+    #[test]
+    fn bottom_right_corner_and_oversized_hand_keep_tip_on_cursor() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        // Extreme bottom-right corner with default size AND oversized hand_len_frac.
+        for &(cx, cy, frac) in &[
+            (1440.0, 895.0, 0.13),
+            (1440.0, 900.0, 0.28),
+            (1440.0, 1008.0, 0.18), // right on nominal grip_y!
+        ] {
+            let pose = phys.compute_hand_pose(
+                cx,
+                cy,
+                1440.0,
+                900.0,
+                frac,
+                true,
+                false,
+                &metrics,
+                1.0 / 120.0,
+            );
+            assert!(pose.rotation.is_finite());
+            assert_tip_on_cursor(&pose, &metrics, cx, cy);
+        }
+    }
+
+    #[test]
+    fn screen_switch_snaps_grip_without_whip_and_preserves_hold() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        phys.press();
+        let _ = phys.compute_hand_pose(
+            2400.0,
+            1200.0,
+            2560.0,
+            1440.0,
+            0.13,
+            true,
+            false,
+            &metrics,
+            1.0 / 120.0,
+        );
+        // Move to a smaller secondary display at the left edge.
+        let pose = phys.compute_hand_pose(
+            40.0,
+            300.0,
+            1440.0,
+            900.0,
+            0.13,
+            true,
+            false,
+            &metrics,
+            1.0 / 120.0,
+        );
+        // Grip should snap directly to the new screen's target instead of whipping from x≈2600.
+        let expected_target = (40.0 + GRIP_LEAN_FRAC * 1440.0).clamp(1440.0 * 0.15, 1440.0 * 1.05);
+        assert!(
+            (pose.grip_x - expected_target).abs() < 0.5,
+            "expected snapped grip_x ~{expected_target}, got {}",
+            pose.grip_x
+        );
+        assert!(phys.held);
+        assert!((pose.press_amount - 1.0).abs() < 1e-4);
+        assert_tip_on_cursor(&pose, &metrics, 40.0, 300.0);
+    }
+
+    #[test]
+    fn settling_stops_when_held_stationary_and_when_switching_to_laser() {
+        let metrics = test_metrics();
+        let mut phys = ArmPhysics::new();
+        phys.press();
+        let _ = phys.compute_hand_pose(
+            500.0,
+            400.0,
+            1440.0,
+            900.0,
+            0.13,
+            true,
+            false,
+            &metrics,
+            1.0 / 120.0,
+        );
+        // Held at target position: not settling.
+        assert!(!phys.is_settling());
+        phys.release();
+        // Now decaying press_amount -> settling.
+        assert!(phys.is_settling());
+        for _ in 0..120 {
+            let _ = phys.compute_hand_pose(
+                500.0,
+                400.0,
+                1440.0,
+                900.0,
+                0.13,
+                true,
+                false,
+                &metrics,
+                1.0 / 60.0,
+            );
+        }
+        assert!(!phys.is_settling());
+
+        // Start an opposite-side flip mid-sweep, then switch to laser: polar state must clear.
+        let _ = phys.compute_hand_pose(400.0, 200.0, 1440.0, 900.0, 0.13, true, true, &metrics, 1.0 / 120.0);
+        let _ = phys.compute_hand_pose(400.0, 800.0, 1440.0, 900.0, 0.13, true, true, &metrics, 1.0 / 120.0);
+        assert!(phys.is_settling());
+        let _ = phys.compute_laser_pose(400.0, 800.0, 1440.0, 900.0, 0.13, 1.0 / 120.0);
+        assert!(!phys.is_settling());
     }
 }

@@ -3,7 +3,8 @@ use crate::preferences::InteractKey;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
 use x11rb::protocol::xfixes::ConnectionExt as XFixesExt;
@@ -11,6 +12,7 @@ use x11rb::protocol::xproto::ConnectionExt as XProtoExt;
 use x11rb::rust_connection::RustConnection;
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static X11_CONN: OnceLock<Mutex<Option<(RustConnection, usize)>>> = OnceLock::new();
 
 pub fn has_input_permission() -> bool {
     true
@@ -18,26 +20,53 @@ pub fn has_input_permission() -> bool {
 
 pub fn request_input_permission() {}
 
-fn connect_x11() -> Option<(RustConnection, usize)> {
-    RustConnection::connect(None).ok()
+fn x11_conn_slot() -> &'static Mutex<Option<(RustConnection, usize)>> {
+    X11_CONN.get_or_init(|| Mutex::new(None))
+}
+
+fn open_x11() -> Option<(RustConnection, usize)> {
+    let (conn, screen_num) = RustConnection::connect(None).ok()?;
+    // Negotiate XFixes version so XFixesHideCursor / XFixesShowCursor are honored by the server.
+    if let Ok(cookie) = conn.xfixes_query_version(4, 0) {
+        let _ = cookie.reply();
+    }
+    Some((conn, screen_num))
+}
+
+/// Executes an X11 operation using a persistent cached connection so that XFixes cursor hiding
+/// remains active across calls and we avoid opening a new X11 socket on every frame.
+fn with_x11<T, F>(mut f: F) -> Option<T>
+where
+    F: FnMut(&RustConnection, usize) -> Option<T>,
+{
+    let mut guard = x11_conn_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = open_x11();
+    }
+    if let Some((conn, screen_num)) = guard.as_ref() {
+        if let Some(val) = f(conn, *screen_num) {
+            return Some(val);
+        }
+    }
+    // Reconnect once in case the X server connection was dropped.
+    *guard = open_x11();
+    let (conn, screen_num) = guard.as_ref()?;
+    f(conn, *screen_num)
 }
 
 pub fn cursor_position() -> (f64, f64) {
-    if let Some((conn, screen_num)) = connect_x11() {
-        let root = conn.setup().roots[screen_num].root;
-        if let Ok(cookie) = conn.query_pointer(root) {
-            if let Ok(reply) = cookie.reply() {
-                return (reply.root_x as f64, reply.root_y as f64);
-            }
-        }
-    }
-    (0.0, 0.0)
+    with_x11(|conn, screen_num| {
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((reply.root_x as f64, reply.root_y as f64))
+    })
+    .unwrap_or((0.0, 0.0))
 }
 
 pub fn active_screen_for_cursor(_cx: f64, _cy: f64) -> ScreenInfo {
-    if let Some((conn, screen_num)) = connect_x11() {
-        let screen = &conn.setup().roots[screen_num];
-        return ScreenInfo {
+    with_x11(|conn, screen_num| {
+        let screen = conn.setup().roots.get(screen_num)?;
+        Some(ScreenInfo {
             frame: Rect::new(
                 0.0,
                 0.0,
@@ -45,28 +74,34 @@ pub fn active_screen_for_cursor(_cx: f64, _cy: f64) -> ScreenInfo {
                 screen.height_in_pixels as f64,
             ),
             scale_factor: 1.0,
-        };
-    }
-    ScreenInfo::default()
+        })
+    })
+    .unwrap_or_default()
 }
 
 pub fn hide_cursor() {
     if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
-        if let Some((conn, screen_num)) = connect_x11() {
-            let root = conn.setup().roots[screen_num].root;
-            let _ = conn.xfixes_hide_cursor(root);
-            let _ = conn.flush();
+        let hidden = with_x11(|conn, screen_num| {
+            let root = conn.setup().roots.get(screen_num)?.root;
+            conn.xfixes_hide_cursor(root).ok()?;
+            conn.flush().ok()?;
+            Some(())
+        })
+        .is_some();
+        if !hidden {
+            CURSOR_HIDDEN.store(false, Ordering::SeqCst);
         }
     }
 }
 
 pub fn show_cursor() {
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        if let Some((conn, screen_num)) = connect_x11() {
-            let root = conn.setup().roots[screen_num].root;
-            let _ = conn.xfixes_show_cursor(root);
-            let _ = conn.flush();
-        }
+        let _ = with_x11(|conn, screen_num| {
+            let root = conn.setup().roots.get(screen_num)?.root;
+            conn.xfixes_show_cursor(root).ok()?;
+            conn.flush().ok()?;
+            Some(())
+        });
     }
 }
 
@@ -75,10 +110,14 @@ pub fn reassert_cursor_hidden() {}
 pub fn configure_overlay_window(window: &winit::window::Window) {
     let _ = window.set_cursor_hittest(false);
     if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Xlib(xlib) = handle.as_raw() {
-            if let Some((conn, _)) = connect_x11() {
-                let win = xlib.window as u32;
-                let _ = conn.shape_rectangles(
+        let x11_win = match handle.as_raw() {
+            RawWindowHandle::Xlib(xlib) => Some(xlib.window as u32),
+            RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+            _ => None,
+        };
+        if let Some(win) = x11_win {
+            let _ = with_x11(|conn, _| {
+                conn.shape_rectangles(
                     shape::SO::SET,
                     shape::SK::INPUT,
                     x11rb::protocol::xproto::ClipOrdering::UNSORTED,
@@ -86,47 +125,60 @@ pub fn configure_overlay_window(window: &winit::window::Window) {
                     0,
                     0,
                     &[],
-                );
-                let _ = conn.flush();
-            }
+                )
+                .ok()?;
+                conn.flush().ok()?;
+                Some(())
+            });
         }
     }
 }
 
 pub fn configure_toolbar_window(_window: &winit::window::Window) {}
 
+fn interact_key_x11_mask(key: InteractKey) -> u16 {
+    match key {
+        InteractKey::Alt => 0x08,  // Mod1Mask
+        InteractKey::Meta => 0x40, // Mod4Mask
+        InteractKey::Ctrl => 0x04, // ControlMask
+        InteractKey::Off => 0,
+    }
+}
+
 pub fn arrow_modifier_held() -> bool {
     query_x11_mask(0x04) // ControlMask
 }
 
 pub fn interact_modifier_held(key: InteractKey) -> bool {
-    match key {
-        InteractKey::Alt => query_x11_mask(0x08),  // Mod1Mask
-        InteractKey::Meta => query_x11_mask(0x40), // Mod4Mask
-        InteractKey::Ctrl => query_x11_mask(0x04), // ControlMask
-        InteractKey::Off => false,
-    }
+    let bit = interact_key_x11_mask(key);
+    bit != 0 && query_x11_mask(bit)
 }
 
 fn query_x11_mask(bit: u16) -> bool {
-    if let Some((conn, screen_num)) = connect_x11() {
-        let root = conn.setup().roots[screen_num].root;
-        if let Ok(cookie) = conn.query_pointer(root) {
-            if let Ok(reply) = cookie.reply() {
-                return (u16::from(reply.mask) & bit) != 0;
-            }
-        }
-    }
-    false
+    with_x11(|conn, screen_num| {
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((u16::from(reply.mask) & bit) != 0)
+    })
+    .unwrap_or(false)
 }
 
 pub struct InputHook {
     active: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     click_through: Arc<AtomicBool>,
+    interact_key: Arc<Mutex<InteractKey>>,
     pass_through_rects: Arc<Mutex<Vec<Rect>>>,
     rx: Receiver<InputEvent>,
     _tx: Sender<InputEvent>,
+    thread: Option<JoinHandle<()>>,
     installed: bool,
+}
+
+impl Default for InputHook {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InputHook {
@@ -134,10 +186,13 @@ impl InputHook {
         let (tx, rx) = mpsc::channel();
         Self {
             active: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             click_through: Arc::new(AtomicBool::new(false)),
+            interact_key: Arc::new(Mutex::new(InteractKey::Alt)),
             pass_through_rects: Arc::new(Mutex::new(Vec::new())),
             rx,
             _tx: tx,
+            thread: None,
             installed: false,
         }
     }
@@ -151,23 +206,33 @@ impl InputHook {
         if self.installed {
             return true;
         }
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            log::warn!("X11 display unavailable; running in Wayland best-effort fallback mode");
+            return false;
+        };
+        let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+            return false;
+        };
+
+        self.shutdown.store(false, Ordering::SeqCst);
         let active = self.active.clone();
+        let shutdown = self.shutdown.clone();
         let click_through = self.click_through.clone();
+        let interact_key = self.interact_key.clone();
         let rects = self.pass_through_rects.clone();
         let tx = self._tx.clone();
-        let _ = std::thread::Builder::new()
+        match thread::Builder::new()
             .name("tinytypehand-x11-poll".into())
             .spawn(move || {
-                let Ok((conn, screen_num)) = RustConnection::connect(None) else {
-                    return;
-                };
-                let root = conn.setup().roots[screen_num].root;
                 let mut was_down = false;
+                let mut was_right_down = false;
                 let mut passing = false;
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                while !shutdown.load(Ordering::SeqCst) {
+                    thread::sleep(std::time::Duration::from_millis(8));
                     if !active.load(Ordering::SeqCst) {
                         was_down = false;
+                        was_right_down = false;
+                        passing = false;
                         continue;
                     }
                     let Ok(cookie) = conn.query_pointer(root) else {
@@ -178,14 +243,31 @@ impl InputHook {
                     };
                     let x = reply.root_x as f64;
                     let y = reply.root_y as f64;
-                    let down = (u16::from(reply.mask) & 0x0100) != 0; // Button1Mask
+                    let mask = u16::from(reply.mask);
+                    let down = (mask & 0x0100) != 0; // Button1Mask
+                    let right_down = (mask & 0x0400) != 0; // Button3Mask
+                    let ik = *interact_key.lock().unwrap_or_else(|e| e.into_inner());
+                    let ik_mask = interact_key_x11_mask(ik);
+                    let via_key = ik_mask != 0 && (mask & ik_mask) != 0;
+                    if right_down && !was_right_down {
+                        was_right_down = true;
+                        let over_rect = rects
+                            .lock()
+                            .map(|r| r.iter().any(|rc| rc.contains(x, y)))
+                            .unwrap_or(false);
+                        if !over_rect && !click_through.load(Ordering::SeqCst) && !via_key {
+                            let _ = tx.send(InputEvent::RightClick { x, y });
+                        }
+                    } else if !right_down {
+                        was_right_down = false;
+                    }
                     if down && !was_down {
                         was_down = true;
                         let over_rect = rects
                             .lock()
                             .map(|r| r.iter().any(|rc| rc.contains(x, y)))
                             .unwrap_or(false);
-                        passing = over_rect || click_through.load(Ordering::SeqCst);
+                        passing = over_rect || click_through.load(Ordering::SeqCst) || via_key;
                         if !passing {
                             let _ = tx.send(InputEvent::MouseDown { x, y });
                         } else {
@@ -203,9 +285,17 @@ impl InputHook {
                         passing = false;
                     }
                 }
-            });
-        self.installed = true;
-        true
+            }) {
+            Ok(handle) => {
+                self.thread = Some(handle);
+                self.installed = true;
+                true
+            }
+            Err(e) => {
+                log::error!("Failed to spawn X11 polling thread: {e}");
+                false
+            }
+        }
     }
 
     pub fn set_active(&self, active: bool) {
@@ -216,17 +306,36 @@ impl InputHook {
         self.click_through.store(on, Ordering::SeqCst);
     }
 
-    pub fn set_interact_key(&self, _key: InteractKey) {}
+    pub fn set_typing_mode(&self, _on: bool) {}
+
+    pub fn set_keys_pass_through(&self, _on: bool) {}
+
+    pub fn set_interact_key(&self, key: InteractKey) {
+        *self.interact_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    }
 
     pub fn set_double_shift_enabled(&self, _enabled: bool) {}
 
     pub fn set_pass_through_rects(&self, rects: Vec<Rect>) {
-        if let Ok(mut guard) = self.pass_through_rects.lock() {
-            *guard = rects;
-        }
+        let mut guard = self
+            .pass_through_rects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = rects;
     }
 
     pub fn try_recv(&self) -> Option<InputEvent> {
         self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for InputHook {
+    fn drop(&mut self) {
+        show_cursor();
+        self.active.store(false, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }

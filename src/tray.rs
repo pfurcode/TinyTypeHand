@@ -8,6 +8,10 @@ pub enum TrayAction {
     Toggle,
     ClearInk,
     ToggleSound,
+    ToggleHold,
+    ToggleSpotlight,
+    SaveBoard,
+    OpenTutorial,
     OpenSettings,
     Quit,
 }
@@ -16,10 +20,16 @@ pub struct TrayController {
     tray: TrayIcon,
     toggle_item: MenuItem,
     clear_item: MenuItem,
+    hold_item: CheckMenuItem,
+    spotlight_item: CheckMenuItem,
     sound_item: CheckMenuItem,
     toggle_id: MenuId,
     clear_id: MenuId,
+    hold_id: MenuId,
+    spotlight_id: MenuId,
+    save_board_id: MenuId,
     sound_id: MenuId,
+    tutorial_id: MenuId,
     settings_id: MenuId,
     quit_id: MenuId,
     icon_off: Icon,
@@ -46,25 +56,49 @@ impl TrayController {
             true,
             None,
         );
+        let hold_item = CheckMenuItem::new(
+            "Hold Annotations",
+            true,
+            prefs.hold_annotations,
+            None,
+        );
+        let spotlight_item = CheckMenuItem::new(
+            "Cursor Spotlight",
+            true,
+            prefs.spotlight_enabled,
+            None,
+        );
+        let save_board_item = MenuItem::new("Save Current Board", true, None);
         let sound_item = CheckMenuItem::new(
             "Tap Sound",
             true,
             prefs.sound_enabled_for(&prefs.selected_style),
             None,
         );
+        let tutorial_item = MenuItem::new("Tutorial & Controls…", true, None);
         let settings_item = MenuItem::new("Settings…", true, None);
         let quit_item = MenuItem::new("Quit TinyTypeHand", true, None);
 
         let toggle_id = toggle_item.id().clone();
         let clear_id = clear_item.id().clone();
+        let hold_id = hold_item.id().clone();
+        let spotlight_id = spotlight_item.id().clone();
+        let save_board_id = save_board_item.id().clone();
         let sound_id = sound_item.id().clone();
+        let tutorial_id = tutorial_item.id().clone();
         let settings_id = settings_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         let _ = menu.append(&toggle_item);
         let _ = menu.append(&clear_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&hold_item);
+        let _ = menu.append(&spotlight_item);
+        let _ = menu.append(&save_board_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&sound_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&tutorial_item);
         let _ = menu.append(&settings_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
@@ -82,10 +116,16 @@ impl TrayController {
             tray,
             toggle_item,
             clear_item,
+            hold_item,
+            spotlight_item,
             sound_item,
             toggle_id,
             clear_id,
+            hold_id,
+            spotlight_id,
+            save_board_id,
             sound_id,
+            tutorial_id,
             settings_id,
             quit_id,
             icon_off,
@@ -93,7 +133,14 @@ impl TrayController {
         })
     }
 
-    pub fn update_state(&self, active: bool, click_through: bool, prefs: &Preferences) {
+    pub fn update_state(
+        &self,
+        active: bool,
+        click_through: bool,
+        hold_mode: bool,
+        spotlight_mode: bool,
+        prefs: &Preferences,
+    ) {
         let icon = if active { &self.icon_on } else { &self.icon_off };
         let _ = self.tray.set_icon(Some(icon.clone()));
         #[cfg(target_os = "macos")]
@@ -119,6 +166,8 @@ impl TrayController {
         ));
         self.clear_item
             .set_text(format!("Clear Drawing    {}", prefs.clear_shortcut.display()));
+        self.hold_item.set_checked(hold_mode);
+        self.spotlight_item.set_checked(spotlight_mode);
         self.sound_item
             .set_checked(prefs.sound_enabled_for(&prefs.selected_style));
     }
@@ -140,8 +189,16 @@ impl TrayController {
                 out.push(TrayAction::Toggle);
             } else if ev.id == self.clear_id {
                 out.push(TrayAction::ClearInk);
+            } else if ev.id == self.hold_id {
+                out.push(TrayAction::ToggleHold);
+            } else if ev.id == self.spotlight_id {
+                out.push(TrayAction::ToggleSpotlight);
+            } else if ev.id == self.save_board_id {
+                out.push(TrayAction::SaveBoard);
             } else if ev.id == self.sound_id {
                 out.push(TrayAction::ToggleSound);
+            } else if ev.id == self.tutorial_id {
+                out.push(TrayAction::OpenTutorial);
             } else if ev.id == self.settings_id {
                 out.push(TrayAction::OpenSettings);
             } else if ev.id == self.quit_id {

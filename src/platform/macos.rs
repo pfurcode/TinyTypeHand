@@ -1,4 +1,7 @@
-use crate::platform::{InputEvent, Rect, ScreenInfo};
+use crate::platform::{
+    cocoa_frame_to_top_left, cocoa_menu_bar_rect, select_screen_for_cursor, InputEvent, Rect,
+    ScreenInfo,
+};
 use crate::preferences::InteractKey;
 use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -8,10 +11,11 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSColor, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type CGDirectDisplayID = u32;
@@ -56,6 +60,8 @@ const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const K_VK_ANSI_S: i64 = 1;
+const K_VK_ANSI_Z: i64 = 6;
 const K_VK_RETURN: i64 = 36;
 const K_VK_DELETE: i64 = 51;
 const K_VK_ESCAPE: i64 = 53;
@@ -101,17 +107,52 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: CFTypeRef;
+    static kCFRunLoopDefaultMode: CFTypeRef;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFTypeRef);
-    fn CFRunLoopRun();
+    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFTypeRef);
+    fn CFRunLoopRunInMode(mode: CFTypeRef, seconds: f64, return_after_source_handled: u8) -> i32;
+    fn CFRunLoopStop(rl: CFRunLoopRef);
 }
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_PANIC_GUARD: Once = Once::new();
+static MENU_BAR_RECTS: OnceLock<Mutex<Vec<Rect>>> = OnceLock::new();
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn menu_bar_rects() -> &'static Mutex<Vec<Rect>> {
+    MENU_BAR_RECTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_in_menu_bar(x: f64, y: f64) -> bool {
+    let rects = lock_unpoison(menu_bar_rects());
+    if rects.is_empty() {
+        // Fallback before first screen query: primary display menu bar only (never negative Y).
+        y >= 0.0 && y <= 26.0
+    } else {
+        rects.iter().any(|r| r.contains(x, y))
+    }
+}
+
+/// Ensures the system cursor is restored if any thread panics while hidden.
+fn install_cursor_panic_guard() {
+    CURSOR_PANIC_GUARD.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            show_cursor();
+            prev(info);
+        }));
+    });
+}
 
 pub fn has_input_permission() -> bool {
     unsafe { AXIsProcessTrusted() }
@@ -141,18 +182,22 @@ fn enable_background_cursor_hiding() {
 }
 
 pub fn hide_cursor() {
+    install_cursor_panic_guard();
     enable_background_cursor_hiding();
     if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
-        unsafe {
-            let _ = CGDisplayHideCursor(CGMainDisplayID());
+        let err = unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+        if err != 0 {
+            CURSOR_HIDDEN.store(false, Ordering::SeqCst);
+            log::warn!("CGDisplayHideCursor failed with error code {err}");
         }
     }
 }
 
 pub fn show_cursor() {
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        unsafe {
-            let _ = CGDisplayShowCursor(CGMainDisplayID());
+        let err = unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+        if err != 0 {
+            log::warn!("CGDisplayShowCursor failed with error code {err}");
         }
     }
 }
@@ -185,23 +230,36 @@ pub fn active_screen_for_cursor(cx: f64, cy: f64) -> ScreenInfo {
         return ScreenInfo::default();
     }
     let primary_h = screens.objectAtIndex(0).frame().size.height;
-    let mut fallback = ScreenInfo::default();
-    for i in 0..screens.count() {
+    let count = screens.count();
+    let mut infos = Vec::with_capacity(count);
+    let mut bar_rects = Vec::with_capacity(count);
+    for i in 0..count {
         let screen = screens.objectAtIndex(i);
         let f = screen.frame();
-        let top_y = primary_h - (f.origin.y + f.size.height);
-        let info = ScreenInfo {
-            frame: Rect::new(f.origin.x, top_y, f.size.width, f.size.height),
+        let vf = screen.visibleFrame();
+        let frame = cocoa_frame_to_top_left(
+            primary_h,
+            f.origin.x,
+            f.origin.y,
+            f.size.width,
+            f.size.height,
+        );
+        bar_rects.push(cocoa_menu_bar_rect(
+            primary_h,
+            f.origin.x,
+            f.origin.y,
+            f.size.width,
+            f.size.height,
+            vf.origin.y,
+            vf.size.height,
+        ));
+        infos.push(ScreenInfo {
+            frame,
             scale_factor: screen.backingScaleFactor(),
-        };
-        if i == 0 {
-            fallback = info;
-        }
-        if info.frame.contains(cx, cy) {
-            return info;
-        }
+        });
     }
-    fallback
+    *lock_unpoison(menu_bar_rects()) = bar_rects;
+    select_screen_for_cursor(&infos, cx, cy)
 }
 
 fn ns_window_from_winit(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
@@ -276,11 +334,15 @@ pub fn interact_modifier_held(key: InteractKey) -> bool {
 
 struct TapShared {
     active: AtomicBool,
+    shutdown: AtomicBool,
     click_through: AtomicBool,
+    typing_mode: AtomicBool,
+    keys_pass_through: AtomicBool,
     double_shift_enabled: AtomicBool,
     state: Mutex<TapMutable>,
     tx: Sender<InputEvent>,
     tap_port: Mutex<usize>,
+    run_loop: Mutex<usize>,
 }
 
 struct TapMutable {
@@ -296,7 +358,14 @@ struct TapMutable {
 pub struct InputHook {
     shared: Arc<TapShared>,
     rx: Receiver<InputEvent>,
+    thread: Option<JoinHandle<()>>,
     installed: bool,
+}
+
+impl Default for InputHook {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InputHook {
@@ -304,7 +373,10 @@ impl InputHook {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(TapShared {
             active: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             click_through: AtomicBool::new(false),
+            typing_mode: AtomicBool::new(false),
+            keys_pass_through: AtomicBool::new(false),
             double_shift_enabled: AtomicBool::new(true),
             state: Mutex::new(TapMutable {
                 interact_key: InteractKey::Alt,
@@ -317,10 +389,12 @@ impl InputHook {
             }),
             tx,
             tap_port: Mutex::new(0),
+            run_loop: Mutex::new(0),
         });
         Self {
             shared,
             rx,
+            thread: None,
             installed: false,
         }
     }
@@ -349,6 +423,7 @@ impl InputHook {
             | (1 << K_CG_EVENT_FLAGS_CHANGED)
             | (1 << K_CG_EVENT_KEY_DOWN);
 
+        self.shared.shutdown.store(false, Ordering::SeqCst);
         let user_info = Arc::into_raw(self.shared.clone()) as *mut c_void;
         let port = unsafe {
             CGEventTapCreate(
@@ -364,41 +439,85 @@ impl InputHook {
             unsafe {
                 let _ = Arc::from_raw(user_info as *const TapShared);
             }
+            log::warn!("CGEventTapCreate returned null (missing Accessibility permission?)");
+            return false;
+        }
+
+        let src = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
+        if src.is_null() {
+            unsafe {
+                CFMachPortInvalidate(port);
+                CFRelease(port as CFTypeRef);
+                let _ = Arc::from_raw(user_info as *const TapShared);
+            }
+            log::error!("CFMachPortCreateRunLoopSource returned null");
             return false;
         }
 
         unsafe {
             CGEventTapEnable(port, false);
         }
-        *self.shared.tap_port.lock().unwrap() = port as usize;
+        *lock_unpoison(&self.shared.tap_port) = port as usize;
 
         let port_addr = port as usize;
-        let _ = thread::Builder::new()
+        let src_addr = src as usize;
+        let user_info_addr = user_info as usize;
+        let shared_thread = self.shared.clone();
+        match thread::Builder::new()
             .name("tinytypehand-event-tap".into())
             .spawn(move || unsafe {
-                let src = CFMachPortCreateRunLoopSource(
-                    std::ptr::null(),
-                    port_addr as CFMachPortRef,
-                    0,
-                );
+                let port = port_addr as CFMachPortRef;
+                let src = src_addr as CFRunLoopSourceRef;
                 let rl = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-                CFRunLoopRun();
-            });
+                *lock_unpoison(&shared_thread.run_loop) = rl as usize;
 
-        self.installed = true;
-        true
+                while !shared_thread.shutdown.load(Ordering::SeqCst) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+                }
+
+                *lock_unpoison(&shared_thread.run_loop) = 0;
+                *lock_unpoison(&shared_thread.tap_port) = 0;
+                CGEventTapEnable(port, false);
+                CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
+                CFRelease(src as CFTypeRef);
+                CFMachPortInvalidate(port);
+                CFRelease(port as CFTypeRef);
+                // Safe: port is invalidated and run loop exited, so tap_callback cannot run again.
+                let _ = Arc::from_raw(user_info_addr as *const TapShared);
+            }) {
+            Ok(handle) => {
+                self.thread = Some(handle);
+                self.installed = true;
+                true
+            }
+            Err(e) => {
+                log::error!("Failed to spawn macOS event tap thread: {e}");
+                *lock_unpoison(&self.shared.tap_port) = 0;
+                unsafe {
+                    CFRelease(src as CFTypeRef);
+                    CFMachPortInvalidate(port);
+                    CFRelease(port as CFTypeRef);
+                    let _ = Arc::from_raw(user_info as *const TapShared);
+                }
+                false
+            }
+        }
     }
 
     pub fn set_active(&self, active: bool) {
         self.shared.active.store(active, Ordering::SeqCst);
-        if let Ok(mut st) = self.shared.state.lock() {
+        if !active {
+            self.shared.keys_pass_through.store(false, Ordering::SeqCst);
+        }
+        {
+            let mut st = lock_unpoison(&self.shared.state);
             st.interact_pressing = false;
             st.passing_through = false;
             st.shift_down_at = None;
             st.last_shift_tap = None;
         }
-        let port = *self.shared.tap_port.lock().unwrap();
+        let port = *lock_unpoison(&self.shared.tap_port);
         if port != 0 {
             unsafe {
                 CGEventTapEnable(port as CFMachPortRef, active);
@@ -410,10 +529,16 @@ impl InputHook {
         self.shared.click_through.store(on, Ordering::SeqCst);
     }
 
+    pub fn set_typing_mode(&self, on: bool) {
+        self.shared.typing_mode.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_keys_pass_through(&self, on: bool) {
+        self.shared.keys_pass_through.store(on, Ordering::SeqCst);
+    }
+
     pub fn set_interact_key(&self, key: InteractKey) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.interact_key = key;
-        }
+        lock_unpoison(&self.shared.state).interact_key = key;
     }
 
     pub fn set_double_shift_enabled(&self, enabled: bool) {
@@ -423,9 +548,7 @@ impl InputHook {
     }
 
     pub fn set_pass_through_rects(&self, rects: Vec<Rect>) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.pass_through_rects = rects;
-        }
+        lock_unpoison(&self.shared.state).pass_through_rects = rects;
     }
 
     pub fn try_recv(&self) -> Option<InputEvent> {
@@ -433,7 +556,47 @@ impl InputHook {
     }
 }
 
+impl Drop for InputHook {
+    fn drop(&mut self) {
+        show_cursor();
+        self.shared.active.store(false, Ordering::SeqCst);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        let port = *lock_unpoison(&self.shared.tap_port);
+        if port != 0 {
+            unsafe {
+                CGEventTapEnable(port as CFMachPortRef, false);
+            }
+        }
+        let rl = *lock_unpoison(&self.shared.run_loop);
+        if rl != 0 {
+            unsafe {
+                CFRunLoopStop(rl as CFRunLoopRef);
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 extern "C" fn tap_callback(
+    proxy: CGEventTapProxy,
+    ev_type: CGEventType,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    match catch_unwind(AssertUnwindSafe(|| {
+        tap_callback_inner(proxy, ev_type, event, user_info)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            log::error!("Panic caught inside macOS CGEventTap callback");
+            event
+        }
+    }
+}
+
+fn tap_callback_inner(
     _proxy: CGEventTapProxy,
     ev_type: CGEventType,
     event: CGEventRef,
@@ -447,9 +610,12 @@ extern "C" fn tap_callback(
     if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
         || ev_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
-        if shared.active.load(Ordering::SeqCst) {
-            let port = *shared.tap_port.lock().unwrap();
+        if shared.active.load(Ordering::SeqCst) && !shared.shutdown.load(Ordering::SeqCst) {
+            let port = *lock_unpoison(&shared.tap_port);
             if port != 0 {
+                if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                    log::warn!("macOS CGEventTap disabled by timeout; re-enabling");
+                }
                 unsafe {
                     CGEventTapEnable(port as CFMachPortRef, true);
                 }
@@ -458,7 +624,7 @@ extern "C" fn tap_callback(
         return event;
     }
 
-    if !shared.active.load(Ordering::SeqCst) {
+    if event.is_null() || !shared.active.load(Ordering::SeqCst) {
         return event;
     }
 
@@ -467,6 +633,7 @@ extern "C" fn tap_callback(
         let flags = unsafe { CGEventGetFlags(event) };
         let ik_mask = if let Ok(mut st) = shared.state.lock() {
             st.input_interrupted_shift = true;
+            st.last_shift_tap = None;
             interact_key_mask(st.interact_key)
         } else {
             0
@@ -480,14 +647,44 @@ extern "C" fn tap_callback(
             let _ = shared.tx.send(InputEvent::EscapePressed);
             return std::ptr::null_mut();
         }
+        if shared.keys_pass_through.load(Ordering::SeqCst) {
+            return event;
+        }
+        let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+            && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+        let shift_held = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+        if cmd_only {
+            if keycode == K_VK_ANSI_Z {
+                let ev = if shift_held {
+                    InputEvent::Redo
+                } else {
+                    InputEvent::Undo
+                };
+                let _ = shared.tx.send(ev);
+                return std::ptr::null_mut();
+            }
+            if keycode == K_VK_ANSI_S && !shift_held {
+                let _ = shared.tx.send(InputEvent::SaveBoard);
+                return std::ptr::null_mut();
+            }
+            if keycode == K_VK_DELETE && !shift_held {
+                let _ = shared.tx.send(InputEvent::ClearAll);
+                return std::ptr::null_mut();
+            }
+        }
+        if !shared.typing_mode.load(Ordering::SeqCst) {
+            return event;
+        }
         let non_shift_mods = flags
             & (K_CG_EVENT_FLAG_MASK_COMMAND
                 | K_CG_EVENT_FLAG_MASK_CONTROL
                 | K_CG_EVENT_FLAG_MASK_ALTERNATE);
         if keycode == K_VK_RETURN || keycode == K_VK_KP_ENTER {
-            if (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
-                && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0
-            {
+            let no_ctrl_alt =
+                (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+            let shift_or_cmd =
+                (flags & (K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_COMMAND)) != 0;
+            if no_ctrl_alt && shift_or_cmd {
                 let _ = shared.tx.send(InputEvent::KeyPin);
                 return std::ptr::null_mut();
             }
@@ -539,7 +736,9 @@ extern "C" fn tap_callback(
                 .tx
                 .send(InputEvent::InteractModifier(ik_mask != 0 && (flags & ik_mask) != 0));
 
-            if shared.double_shift_enabled.load(Ordering::SeqCst) {
+            if shared.double_shift_enabled.load(Ordering::SeqCst)
+                && !shared.typing_mode.load(Ordering::SeqCst)
+            {
                 let mod_bits = flags
                     & (K_CG_EVENT_FLAG_MASK_SHIFT
                         | K_CG_EVENT_FLAG_MASK_CONTROL
@@ -627,9 +826,9 @@ extern "C" fn tap_callback(
     }
 
     if is_down {
-        // Also let clicks in top menu bar (y <= 26) or pass-through rects (toolbar) go through.
-        st.passing_through =
-            loc.y <= 26.0 || st.pass_through_rects.iter().any(|r| r.contains(loc.x, loc.y));
+        // Also let clicks in any display's top menu bar or pass-through rects (toolbar) go through.
+        st.passing_through = is_in_menu_bar(loc.x, loc.y)
+            || st.pass_through_rects.iter().any(|r| r.contains(loc.x, loc.y));
     }
     if st.passing_through {
         if is_up {
@@ -639,11 +838,19 @@ extern "C" fn tap_callback(
     }
 
     if is_down {
-        let _ = shared.tx.send(InputEvent::MouseDown { x: loc.x, y: loc.y });
+        if ev_type == K_CG_EVENT_RIGHT_MOUSE_DOWN {
+            let _ = shared
+                .tx
+                .send(InputEvent::RightClick { x: loc.x, y: loc.y });
+        } else {
+            let _ = shared.tx.send(InputEvent::MouseDown { x: loc.x, y: loc.y });
+        }
         return std::ptr::null_mut();
     }
     if is_up {
-        let _ = shared.tx.send(InputEvent::MouseUp);
+        if ev_type != K_CG_EVENT_RIGHT_MOUSE_UP {
+            let _ = shared.tx.send(InputEvent::MouseUp);
+        }
         return std::ptr::null_mut();
     }
     if is_drag {

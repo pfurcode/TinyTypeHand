@@ -16,6 +16,13 @@ pub struct HotKeyController {
 
 impl HotKeyController {
     pub fn new(prefs: &Preferences) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if crate::platform::is_wayland() {
+            return Err(
+                "Wayland session: bind `tinytypehand toggle` / `tinytypehand clear` in Hyprland"
+                    .into(),
+            );
+        }
         let manager =
             GlobalHotKeyManager::new().map_err(|e| format!("hotkey manager init failed: {e}"))?;
         let mut ctrl = Self {
