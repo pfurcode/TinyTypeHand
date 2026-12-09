@@ -130,7 +130,7 @@ Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and
 - **macOS**: Grant **Accessibility** permission when prompted so TinyTypeHand can intercept clicks (`CGEventTap`) and hide the system cursor cleanly.
 - **Linux (X11 / Wayland / Omarchy)**:
   - On **X11**, TinyTypeHand uses `XFixes` cursor hiding, `XShape` input pass-through, and pointer polling.
-  - On **Wayland** (including **Hyprland / Omarchy**), TinyTypeHand supports native Wayland overlays and Hyprland IPC window placement (see [`hypr/tinytypehand.conf`](hypr/tinytypehand.conf) for ready-to-source window rules and `toggle` / `clear` / `click-through` keybinds); you can also force XWayland with `WINIT_UNIX_BACKEND=x11 tinytypehand` if you prefer X11 input-shape behavior.
+  - On **Wayland** (including **Hyprland / Omarchy**), TinyTypeHand supports native Wayland overlays and Hyprland IPC window placement (see [`hypr/tinytypehand.lua`](hypr/tinytypehand.lua) for Lua-config Hyprland, or [`hypr/tinytypehand.conf`](hypr/tinytypehand.conf) for hyprlang, for ready-to-source window rules and `toggle` / `clear` / `click-through` keybinds); you can also force XWayland with `WINIT_UNIX_BACKEND=x11 tinytypehand` if you prefer X11 input-shape behavior.
 - **Windows**: Uses dynamically managed `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks (active only while the overlay is on), Per-Monitor DPI v2 coordinate scaling, DWM-transparent `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` overlays, theme-aware system tray icons, and a per-session single-instance guard. On European AltGr keyboards, AltGr typing works natively in the live typewriter.
 
 ---

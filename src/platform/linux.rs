@@ -198,6 +198,19 @@ pub fn configure_overlay_window(window: &winit::window::Window) {
 
 pub fn configure_toolbar_window(window: &winit::window::Window) {
     window.set_decorations(false);
+    if is_wayland() {
+        // Undo the empty input region set by `release_hidden_window_input`.
+        let _ = window.set_cursor_hittest(true);
+    }
+}
+
+/// `Window::set_visible(false)` is a no-op on Wayland, so a "hidden" overlay or
+/// toolbar stays mapped (fullscreen and pinned, for the overlay) and swallows every
+/// click. Give it an empty input region so clicks reach the windows underneath.
+pub fn release_hidden_window_input(window: &winit::window::Window) {
+    if is_wayland() {
+        let _ = window.set_cursor_hittest(false);
+    }
 }
 
 pub fn position_overlay_window(_window: &winit::window::Window, frame: Rect) {
@@ -224,6 +237,18 @@ pub fn position_toolbar_window(_window: &winit::window::Window, rect: Rect) {
         );
         hyprland::raise_window("tinytypehand-toolbar");
     }
+}
+
+/// On Hyprland a move sent before the compositor maps the toolbar is dropped and the
+/// window lands at the default float position (screen center). Reports whether the
+/// toolbar actually sits at `rect`; always true where placement is not IPC-driven.
+pub fn toolbar_window_placed(rect: Rect) -> bool {
+    if !(is_wayland() && hyprland::is_hyprland()) {
+        return true;
+    }
+    hyprland::window_origin("tinytypehand-toolbar").is_some_and(|(x, y)| {
+        (x - rect.x.round() as i32).abs() <= 1 && (y - rect.y.round() as i32).abs() <= 1
+    })
 }
 
 pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {

@@ -142,6 +142,9 @@ fn compute_toolbar_rect_scaled(
     Rect::new(x, y, w, h)
 }
 
+/// Up to ~1 s of 50 ms retries for Hyprland to accept the toolbar position.
+const TOOLBAR_PLACE_RETRIES: u8 = 20;
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn compute_toolbar_rect(screen: Rect, desired_w: f64, desired_h: f64) -> Rect {
     compute_toolbar_rect_scaled(screen, desired_w, desired_h, 1.0)
@@ -411,6 +414,8 @@ pub struct TinyTypeHandApp {
     gpu_recovery_needed: bool,
     next_gpu_retry_at: Option<Instant>,
     windows_resnap_needed: bool,
+    /// Re-send the toolbar position after it renders until Hyprland has applied it.
+    toolbar_place_retries: u8,
     cached_frame_period: Duration,
 
     active: bool,
@@ -527,6 +532,7 @@ impl TinyTypeHandApp {
             gpu_recovery_needed: false,
             next_gpu_retry_at: None,
             windows_resnap_needed: false,
+            toolbar_place_retries: 0,
             cached_frame_period: BUSY_MAILBOX_INTERVAL,
             active: false,
             click_through: false,
@@ -1049,6 +1055,7 @@ impl TinyTypeHandApp {
                         tb.window.set_visible(true);
                         platform::configure_toolbar_window(&tb.window);
                         platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                        self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
                         platform::set_window_capture_excluded(
                             &tb.window,
                             self.prefs.hide_toolbar_from_capture,
@@ -1775,6 +1782,7 @@ impl TinyTypeHandApp {
                 win.set_cursor_visible(true);
             }
             win.set_visible(false);
+            platform::release_hidden_window_input(win);
         }
         if let Some(ref tb) = self.toolbar_window {
             if self.toolbar_focusable {
@@ -1783,6 +1791,7 @@ impl TinyTypeHandApp {
             }
             platform::set_toolbar_click_through(&tb.window, true);
             tb.window.set_visible(false);
+            platform::release_hidden_window_input(&tb.window);
         }
         self.toolbar_visible = false;
         self.toolbar_ui.close_trays();
@@ -2429,9 +2438,13 @@ impl TinyTypeHandApp {
                     platform::set_toolbar_click_through(&tb.window, true);
                 }
                 tb.window.set_visible(should_show_toolbar);
+                if !should_show_toolbar {
+                    platform::release_hidden_window_input(&tb.window);
+                }
                 if should_show_toolbar {
                     platform::configure_toolbar_window(&tb.window);
                     platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                    self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
                     platform::set_window_capture_excluded(
                         &tb.window,
                         self.prefs.hide_toolbar_from_capture,
@@ -2748,6 +2761,17 @@ impl TinyTypeHandApp {
             }
             None => {
                 self.toolbar_repaint_at = None;
+            }
+        }
+        if self.toolbar_place_retries > 0 {
+            if platform::toolbar_window_placed(self.toolbar_rect) {
+                self.toolbar_place_retries = 0;
+            } else {
+                self.toolbar_place_retries -= 1;
+                if let Some(ref tb) = self.toolbar_window {
+                    platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                }
+                self.toolbar_repaint_at = Instant::now().checked_add(Duration::from_millis(50));
             }
         }
         let next_trays = (
@@ -3228,6 +3252,13 @@ impl ApplicationHandler for TinyTypeHandApp {
                         self.update_toolbar_layout();
                     }
                 }
+                // Compositor close (e.g. Hyprland Super+W) hides the overlay like the
+                // toolbar's Exit button instead of being ignored.
+                WindowEvent::CloseRequested => {
+                    if self.active {
+                        self.deactivate(true);
+                    }
+                }
                 WindowEvent::Occluded(occluded) => {
                     self.overlay_occluded = occluded;
                     if !occluded && self.active {
@@ -3292,6 +3323,11 @@ impl ApplicationHandler for TinyTypeHandApp {
                     self.update_toolbar_layout();
                     if let Some(ref tb) = self.toolbar_window {
                         tb.window.request_redraw();
+                    }
+                }
+                WindowEvent::CloseRequested => {
+                    if self.active {
+                        self.deactivate(true);
                     }
                 }
                 WindowEvent::RedrawRequested if self.active && self.toolbar_visible => {

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use std::time::Duration;
 const MAX_HYPR_RESPONSE_BYTES: u64 = 256 * 1024;
 
 static RUNTIME_RULES_INSTALLED: Once = Once::new();
+static RULE_SYNTAX: OnceLock<RuleSyntax> = OnceLock::new();
 
 pub fn is_hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
@@ -94,13 +95,100 @@ pub fn parse_hyprland_version(raw: &str) -> Option<(u32, u32)> {
     parse_major_minor(&info.version).or_else(|| parse_major_minor(&info.tag))
 }
 
-/// Builds the Hyprland IPC `keyword` commands that override tiling, borders,
+/// Which window-rule syntax the running Hyprland accepts over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSyntax {
+    /// Hyprland with Lua config (0.55+): `keyword` is gone, rules go through
+    /// `eval hl.window_rule({ ... })`.
+    Lua,
+    /// Hyprland 0.53/0.54 hyprlang: `keyword windowrule <effect>, match:class ^(...)$`.
+    WindowRule,
+    /// Older Hyprland: `keyword windowrulev2 <effect>, class:^(...)$`.
+    WindowRuleV2,
+}
+
+impl RuleSyntax {
+    fn label(self) -> &'static str {
+        match self {
+            RuleSyntax::Lua => "lua hl.window_rule",
+            RuleSyntax::WindowRule => "windowrule v0.53+",
+            RuleSyntax::WindowRuleV2 => "windowrulev2",
+        }
+    }
+}
+
+const OVERLAY_CLASS: &str = "tinytypehand-overlay";
+const TOOLBAR_CLASS: &str = "tinytypehand-toolbar";
+const SETTINGS_CLASS: &str = "tinytypehand-settings";
+
+/// Lua `hl.window_rule` fields per class, as `(field, lua literal)` pairs.
+fn lua_rule_fields(class: &str) -> &'static [(&'static str, &'static str)] {
+    match class {
+        OVERLAY_CLASS => &[
+            ("float", "true"),
+            ("pin", "true"),
+            ("decorate", "false"),
+            ("border_size", "0"),
+            ("rounding", "0"),
+            ("no_shadow", "true"),
+            ("no_blur", "true"),
+            ("no_anim", "true"),
+            ("no_dim", "true"),
+            ("opacity", "\"1.0 override 1.0 override\""),
+            ("size", "\"100% 100%\""),
+            ("move", "\"0 0\""),
+            ("suppress_event", "\"maximize fullscreen\""),
+        ],
+        TOOLBAR_CLASS => &[
+            ("float", "true"),
+            ("pin", "true"),
+            ("decorate", "false"),
+            ("border_size", "0"),
+            ("rounding", "0"),
+            ("no_shadow", "true"),
+            ("no_blur", "true"),
+            ("no_anim", "true"),
+            ("no_dim", "true"),
+            ("no_initial_focus", "true"),
+            ("opacity", "\"1.0 override 1.0 override\""),
+        ],
+        SETTINGS_CLASS => &[
+            ("float", "true"),
+            ("center", "true"),
+            ("size", "\"820 580\""),
+        ],
+        _ => &[],
+    }
+}
+
+fn lua_window_rule_command(class: &str) -> String {
+    let mut fields = vec![
+        format!("name = \"{class}\""),
+        format!("match = {{ class = \"^({class})$\" }}"),
+    ];
+    fields.extend(
+        lua_rule_fields(class)
+            .iter()
+            .map(|(key, value)| format!("{key} = {value}")),
+    );
+    format!("eval hl.window_rule({{ {} }})", fields.join(", "))
+}
+
+/// Builds the Hyprland IPC commands that override tiling, borders,
 /// titlebars/decorations, shadows, blur, animations, and initial focus for
 /// TinyTypeHand's windows — without requiring manual `hyprland.conf` edits.
 ///
-/// Hyprland >= 0.53 uses the unified `windowrule` syntax (`<effect>, match:class ^(...)$`);
-/// older Hyprland versions use `windowrulev2` (`<effect>, class:^(...)$`).
-pub fn runtime_window_rule_commands(v053_or_newer: bool) -> Vec<String> {
+/// Lua-config Hyprland gets one `eval hl.window_rule({...})` per window class;
+/// hyprlang versions get one `keyword` command per effect.
+pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
+    if syntax == RuleSyntax::Lua {
+        return [OVERLAY_CLASS, TOOLBAR_CLASS, SETTINGS_CLASS]
+            .iter()
+            .map(|class| lua_window_rule_command(class))
+            .collect();
+    }
+
+    let v053_or_newer = syntax == RuleSyntax::WindowRule;
     let mut cmds = Vec::new();
     let mut push_rules = |class: &str, effects: &[&str]| {
         for effect in effects {
@@ -196,15 +284,37 @@ pub fn runtime_window_rule_commands(v053_or_newer: bool) -> Vec<String> {
     cmds
 }
 
-fn detect_v053_rule_syntax() -> bool {
+fn is_ok(resp: &str) -> bool {
+    resp.trim().eq_ignore_ascii_case("ok")
+}
+
+/// Detected once per process; Lua-config Hyprland also needs Lua dispatchers.
+fn rule_syntax() -> RuleSyntax {
+    *RULE_SYNTAX.get_or_init(detect_rule_syntax)
+}
+
+fn detect_rule_syntax() -> RuleSyntax {
+    // Lua-config Hyprland answers `eval`; hyprlang builds reply "unknown request".
+    if request("eval return 1").is_some_and(|r| is_ok(&r)) {
+        return RuleSyntax::Lua;
+    }
     if let Some(raw) = request("j/version") {
         if let Some((major, minor)) = parse_hyprland_version(&raw) {
-            return major > 0 || minor >= 53;
+            return if major > 0 || minor >= 53 {
+                RuleSyntax::WindowRule
+            } else {
+                RuleSyntax::WindowRuleV2
+            };
         }
     }
     // Fallback probe if `j/version` was unavailable: test a benign v0.53 rule.
-    request("keyword windowrule float on, match:class ^(tinytypehand-overlay)$")
-        .is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
+    if request("keyword windowrule float on, match:class ^(tinytypehand-overlay)$")
+        .is_some_and(|r| is_ok(&r))
+    {
+        RuleSyntax::WindowRule
+    } else {
+        RuleSyntax::WindowRuleV2
+    }
 }
 
 /// Injects runtime window rules into the active Hyprland instance before TinyTypeHand
@@ -215,16 +325,16 @@ pub fn install_runtime_window_rules() {
         return;
     }
     RUNTIME_RULES_INSTALLED.call_once(|| {
-        let v053 = detect_v053_rule_syntax();
-        let cmds = runtime_window_rule_commands(v053);
+        let syntax = rule_syntax();
+        let cmds = runtime_window_rule_commands(syntax);
         let mut applied = 0usize;
         for cmd in &cmds {
             match request(cmd) {
-                Some(resp) if resp.trim().eq_ignore_ascii_case("ok") => {
+                Some(resp) if is_ok(&resp) => {
                     applied += 1;
                 }
                 Some(resp) => {
-                    log::debug!("Hyprland rule '{cmd}' returned: {}", resp.trim());
+                    log::warn!("Hyprland rule '{cmd}' returned: {}", resp.trim());
                 }
                 None => {}
             }
@@ -232,7 +342,7 @@ pub fn install_runtime_window_rules() {
         log::info!(
             "Applied {applied}/{} Hyprland runtime window rules (syntax={})",
             cmds.len(),
-            if v053 { "windowrule v0.53+" } else { "windowrulev2" }
+            syntax.label()
         );
     });
 }
@@ -335,39 +445,119 @@ pub fn active_screen_for_cursor(cx: f64, cy: f64) -> Option<ScreenInfo> {
     parse_active_screen(&raw, cx, cy)
 }
 
+fn window_selector(class: &str) -> String {
+    format!("class:^({class})$")
+}
+
+/// Hyprland IPC commands that float, size, and move a window, in the given syntax.
+pub fn place_window_commands(
+    syntax: RuleSyntax,
+    class: &str,
+    x: i32,
+    y: i32,
+    size: Option<(i32, i32)>,
+) -> Vec<String> {
+    let sel = window_selector(class);
+    let mut cmds = Vec::new();
+    if syntax == RuleSyntax::Lua {
+        cmds.push(format!(
+            "dispatch hl.dsp.window.float({{ action = \"on\", window = \"{sel}\" }})"
+        ));
+        if let Some((w, h)) = size {
+            cmds.push(format!(
+                "dispatch hl.dsp.window.resize({{ x = {w}, y = {h}, window = \"{sel}\" }})"
+            ));
+        }
+        cmds.push(format!(
+            "dispatch hl.dsp.window.move({{ x = {x}, y = {y}, window = \"{sel}\" }})"
+        ));
+    } else {
+        cmds.push(format!("dispatch setfloating {sel}"));
+        if let Some((w, h)) = size {
+            cmds.push(format!("dispatch resizewindowpixel exact {w} {h},{sel}"));
+        }
+        cmds.push(format!("dispatch movewindowpixel exact {x} {y},{sel}"));
+    }
+    cmds
+}
+
+pub fn raise_window_command(syntax: RuleSyntax, class: &str) -> String {
+    let sel = window_selector(class);
+    if syntax == RuleSyntax::Lua {
+        format!("dispatch hl.dsp.window.alter_zorder({{ mode = \"top\", window = \"{sel}\" }})")
+    } else {
+        format!("dispatch alterzorder top,{sel}")
+    }
+}
+
+pub fn focus_window_command(syntax: RuleSyntax, class: &str) -> String {
+    let sel = window_selector(class);
+    if syntax == RuleSyntax::Lua {
+        format!("dispatch hl.dsp.focus({{ window = \"{sel}\" }})")
+    } else {
+        format!("dispatch focuswindow {sel}")
+    }
+}
+
+fn send_all(cmds: &[String]) {
+    for cmd in cmds {
+        log::debug!("Hyprland IPC: {cmd}");
+        if let Some(resp) = request(cmd) {
+            if !is_ok(&resp) {
+                log::warn!("Hyprland '{cmd}' returned: {}", resp.trim());
+            }
+        }
+    }
+}
+
 pub fn place_window(class: &str, x: f64, y: f64, w: Option<f64>, h: Option<f64>) {
     if class.is_empty() || !x.is_finite() || !y.is_finite() {
         return;
     }
-    let sel = format!("class:^({class})$");
-    // Explicitly ensure floating (idempotent) so `resizewindowpixel` & `movewindowpixel`
-    // still take effect even if the user ran `hyprctl reload` mid-session.
-    dispatch(&format!("setfloating {sel}"));
-    if let (Some(w), Some(h)) = (w, h) {
-        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-            dispatch(&format!(
-                "resizewindowpixel exact {} {},{sel}",
-                w.round() as i32,
-                h.round() as i32
-            ));
+    let size = match (w, h) {
+        (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+            Some((w.round() as i32, h.round() as i32))
         }
-    }
-    dispatch(&format!(
-        "movewindowpixel exact {} {},{sel}",
+        _ => None,
+    };
+    // Explicitly ensure floating (idempotent) so resize & move still take effect
+    // even if the user reloaded Hyprland mid-session.
+    send_all(&place_window_commands(
+        rule_syntax(),
+        class,
         x.round() as i32,
-        y.round() as i32
+        y.round() as i32,
+        size,
     ));
+}
+
+#[derive(Debug, Deserialize)]
+struct HyprClient {
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    at: [i32; 2],
+}
+
+pub fn parse_window_origin(raw: &str, class: &str) -> Option<(i32, i32)> {
+    let clients: Vec<HyprClient> = serde_json::from_str(raw.trim()).ok()?;
+    clients.iter().find(|c| c.class == class).map(|c| (c.at[0], c.at[1]))
+}
+
+/// Where Hyprland currently has the window of `class`, if it is mapped.
+pub fn window_origin(class: &str) -> Option<(i32, i32)> {
+    parse_window_origin(&request("j/clients")?, class)
 }
 
 pub fn raise_window(class: &str) {
     if !class.is_empty() {
-        dispatch(&format!("alterzorder top,class:^({class})$"));
+        send_all(&[raise_window_command(rule_syntax(), class)]);
     }
 }
 
 pub fn focus_window(class: &str) {
     if !class.is_empty() {
-        dispatch(&format!("focuswindow class:^({class})$"));
+        send_all(&[focus_window_command(rule_syntax(), class)]);
     }
 }
 
@@ -456,7 +646,7 @@ mod tests {
 
     #[test]
     fn runtime_window_rules_cover_overlay_toolbar_and_settings_for_both_syntaxes() {
-        let modern = runtime_window_rule_commands(true);
+        let modern = runtime_window_rule_commands(RuleSyntax::WindowRule);
         assert!(modern
             .iter()
             .any(|c| c == "keyword windowrule float on, match:class ^(tinytypehand-toolbar)$"));
@@ -470,7 +660,7 @@ mod tests {
             .iter()
             .any(|c| c == "keyword windowrule float on, match:class ^(tinytypehand-settings)$"));
 
-        let legacy = runtime_window_rule_commands(false);
+        let legacy = runtime_window_rule_commands(RuleSyntax::WindowRuleV2);
         assert!(legacy
             .iter()
             .any(|c| c == "keyword windowrulev2 float, class:^(tinytypehand-toolbar)$"));
@@ -480,5 +670,83 @@ mod tests {
         assert!(legacy
             .iter()
             .any(|c| c == "keyword windowrulev2 decorate 0, class:^(tinytypehand-toolbar)$"));
+    }
+
+    #[test]
+    fn runtime_window_rules_use_lua_eval_on_lua_config_hyprland() {
+        let lua = runtime_window_rule_commands(RuleSyntax::Lua);
+        assert_eq!(lua.len(), 3);
+        assert!(lua.iter().all(|c| c.starts_with("eval hl.window_rule({ ")));
+        assert!(lua.iter().all(|c| !c.contains("keyword")));
+
+        let toolbar = lua
+            .iter()
+            .find(|c| c.contains("class = \"^(tinytypehand-toolbar)$\""))
+            .expect("toolbar rule");
+        assert!(toolbar.contains("name = \"tinytypehand-toolbar\""));
+        assert!(toolbar.contains("float = true"));
+        assert!(toolbar.contains("decorate = false"));
+        assert!(toolbar.contains("no_initial_focus = true"));
+        assert!(toolbar.contains("opacity = \"1.0 override 1.0 override\""));
+
+        let overlay = lua
+            .iter()
+            .find(|c| c.contains("class = \"^(tinytypehand-overlay)$\""))
+            .expect("overlay rule");
+        assert!(overlay.contains("border_size = 0"));
+        assert!(overlay.contains("size = \"100% 100%\""));
+        assert!(overlay.contains("suppress_event = \"maximize fullscreen\""));
+
+        let settings = lua
+            .iter()
+            .find(|c| c.contains("class = \"^(tinytypehand-settings)$\""))
+            .expect("settings rule");
+        assert!(settings.contains("center = true"));
+        assert!(settings.contains("size = \"820 580\""));
+    }
+
+    #[test]
+    fn window_placement_uses_lua_dispatchers_on_lua_config_hyprland() {
+        let lua = place_window_commands(RuleSyntax::Lua, "tinytypehand-toolbar", 2919, 944, Some((818, 58)));
+        assert_eq!(
+            lua,
+            vec![
+                r#"dispatch hl.dsp.window.float({ action = "on", window = "class:^(tinytypehand-toolbar)$" })"#,
+                r#"dispatch hl.dsp.window.resize({ x = 818, y = 58, window = "class:^(tinytypehand-toolbar)$" })"#,
+                r#"dispatch hl.dsp.window.move({ x = 2919, y = 944, window = "class:^(tinytypehand-toolbar)$" })"#,
+            ]
+        );
+        assert_eq!(
+            raise_window_command(RuleSyntax::Lua, "tinytypehand-toolbar"),
+            r#"dispatch hl.dsp.window.alter_zorder({ mode = "top", window = "class:^(tinytypehand-toolbar)$" })"#
+        );
+        assert_eq!(
+            focus_window_command(RuleSyntax::Lua, "tinytypehand-toolbar"),
+            r#"dispatch hl.dsp.focus({ window = "class:^(tinytypehand-toolbar)$" })"#
+        );
+
+        let legacy = place_window_commands(RuleSyntax::WindowRule, "tinytypehand-overlay", 0, 0, None);
+        assert_eq!(
+            legacy,
+            vec![
+                "dispatch setfloating class:^(tinytypehand-overlay)$",
+                "dispatch movewindowpixel exact 0 0,class:^(tinytypehand-overlay)$",
+            ]
+        );
+        assert_eq!(
+            raise_window_command(RuleSyntax::WindowRuleV2, "tinytypehand-toolbar"),
+            "dispatch alterzorder top,class:^(tinytypehand-toolbar)$"
+        );
+    }
+
+    #[test]
+    fn parse_window_origin_finds_class() {
+        let json = r#"[
+            {"class": "Alacritty", "at": [10, 20]},
+            {"class": "tinytypehand-toolbar", "at": [2919, 1358], "size": [818, 58]}
+        ]"#;
+        assert_eq!(parse_window_origin(json, "tinytypehand-toolbar"), Some((2919, 1358)));
+        assert_eq!(parse_window_origin(json, "tinytypehand-overlay"), None);
+        assert_eq!(parse_window_origin("not json", "tinytypehand-toolbar"), None);
     }
 }
