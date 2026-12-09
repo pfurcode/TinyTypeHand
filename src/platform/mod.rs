@@ -220,6 +220,25 @@ pub fn configure_toolbar_window(window: &winit::window::Window) {
     imp::configure_toolbar_window(window)
 }
 
+/// Whether the toolbar window really sits at `rect` (see the Linux implementation).
+pub fn toolbar_window_placed(rect: Rect) -> bool {
+    #[cfg(target_os = "linux")]
+    return imp::toolbar_window_placed(rect);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rect;
+        true
+    }
+}
+
+/// Stops a hidden overlay/toolbar from taking input where hiding does not unmap it.
+pub fn release_hidden_window_input(window: &winit::window::Window) {
+    #[cfg(target_os = "linux")]
+    imp::release_hidden_window_input(window);
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+}
+
 pub fn position_overlay_window(window: &winit::window::Window, frame: Rect) {
     imp::position_overlay_window(window, frame)
 }
