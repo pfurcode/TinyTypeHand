@@ -355,6 +355,8 @@ fn apply_toolbar_exstyle(hwnd: HWND, focusable: bool, click_through: bool) {
     }
 }
 
+pub fn prepare_for_windows() {}
+
 pub fn configure_overlay_window(window: &winit::window::Window) {
     if let Some(hwnd) = hwnd_from_winit(window) {
         let click_through = OVERLAY_CLICK_THROUGH.load(Ordering::SeqCst);

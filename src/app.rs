@@ -3125,6 +3125,9 @@ impl ApplicationHandler for TinyTypeHandApp {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let first_resume = self.overlay_window.is_none();
+        if first_resume {
+            platform::prepare_for_windows();
+        }
         if self.tray.is_none() {
             match TrayController::new(&self.prefs) {
                 Ok(t) => self.tray = Some(t),

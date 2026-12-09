@@ -162,7 +162,14 @@ pub fn show_cursor() {
 
 pub fn reassert_cursor_hidden() {}
 
+pub fn prepare_for_windows() {
+    if hyprland::is_hyprland() {
+        hyprland::install_runtime_window_rules();
+    }
+}
+
 pub fn configure_overlay_window(window: &winit::window::Window) {
+    window.set_decorations(false);
     let _ = window.set_cursor_hittest(false);
     if let Ok(handle) = window.window_handle() {
         let x11_win = match handle.as_raw() {
@@ -189,7 +196,9 @@ pub fn configure_overlay_window(window: &winit::window::Window) {
     }
 }
 
-pub fn configure_toolbar_window(_window: &winit::window::Window) {}
+pub fn configure_toolbar_window(window: &winit::window::Window) {
+    window.set_decorations(false);
+}
 
 pub fn position_overlay_window(_window: &winit::window::Window, frame: Rect) {
     if is_wayland() && hyprland::is_hyprland() {

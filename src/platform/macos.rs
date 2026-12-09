@@ -390,6 +390,8 @@ fn ns_window_from_winit(window: &winit::window::Window) -> Option<Retained<NSWin
     }
 }
 
+pub fn prepare_for_windows() {}
+
 pub fn configure_overlay_window(window: &winit::window::Window) {
     let _ = window.set_cursor_hittest(false);
     if let Some(ns_win) = ns_window_from_winit(window) {

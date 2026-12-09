@@ -208,6 +208,10 @@ pub fn reassert_cursor_hidden() {
     imp::reassert_cursor_hidden()
 }
 
+pub fn prepare_for_windows() {
+    imp::prepare_for_windows()
+}
+
 pub fn configure_overlay_window(window: &winit::window::Window) {
     imp::configure_overlay_window(window)
 }
