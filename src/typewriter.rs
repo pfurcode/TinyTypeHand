@@ -810,8 +810,7 @@ impl TypewriterOverlay {
         self.last_screen = Some((sw, sh));
         let cx = sanitize_f32(cursor_x, sw * 0.5);
         let cy = sanitize_f32(cursor_y, sh * 0.5);
-        let ax = cx + 34.0;
-        let ay = (cy - STRIP_HEIGHT * self.font_scale - 22.0).max(MIN_STRIP_Y);
+        let (ax, ay) = self.strip_anchor_for_cursor(cx, cy);
         let final_ay = self.make_room_for_new_strip(ax, ay);
         let mut strip = TypeStrip::new(ax, final_ay, accent_color, self.font_scale, now);
         let (tx, ty) = strip.clamped_target_pos(sw, sh);
@@ -1024,7 +1023,7 @@ impl TypewriterOverlay {
     }
 
     /// Enqueues a string to be automatically typed with realistic mechanical cadence
-    /// (used by `tinytypehand type "..."`).
+    /// (used by `tappy type "..."`).
     pub fn enqueue_text(&mut self, text: &str, now: Instant) {
         let mut chars = text.chars().peekable();
         while let Some(raw_ch) = chars.next() {
@@ -1077,6 +1076,16 @@ impl TypewriterOverlay {
         let max_chars = (44.0 / scale).round().clamp(20.0, 64.0) as usize;
         let usable = (sw * 0.72 - pad_x * 2.0 - 16.0 * scale).max(cell_adv * min_chars as f32);
         ((usable / cell_adv).floor() as usize).clamp(min_chars, max_chars)
+    }
+
+    /// Places a newly opened typewriter strip directly where the hand is pointing so the
+    /// blinking caret / first character aligns with `(cursor_x, cursor_y)`.
+    fn strip_anchor_for_cursor(&self, cursor_x: f32, cursor_y: f32) -> (f32, f32) {
+        let strip_h = STRIP_HEIGHT * self.font_scale;
+        let pad_x = STRIP_PAD_X * self.font_scale;
+        let ax = (cursor_x - pad_x).max(STRIP_MARGIN_X);
+        let ay = (cursor_y - strip_h * 0.5).max(MIN_STRIP_Y);
+        (ax, ay)
     }
 
     /// Makes room for a newly spawned strip at `(ax, ay)` by cascading colliding non-exiting strips
@@ -1308,15 +1317,14 @@ impl TypewriterOverlay {
         }
 
         if need_new {
-            let strip_h = STRIP_HEIGHT * self.font_scale;
             let (ax, ay) = if need_wrap {
                 if let Some(prev) = self.strips.last() {
                     (prev.anchor_x, prev.anchor_y)
                 } else {
-                    (cx + 34.0, (cy - strip_h - 22.0).max(MIN_STRIP_Y))
+                    self.strip_anchor_for_cursor(cx, cy)
                 }
             } else {
-                (cx + 34.0, (cy - strip_h - 22.0).max(MIN_STRIP_Y))
+                self.strip_anchor_for_cursor(cx, cy)
             };
 
             let final_ay = self.make_room_for_new_strip(ax, ay);
@@ -1520,7 +1528,7 @@ impl TypewriterOverlay {
         let mut events = Vec::new();
         let mut typed_now = false;
 
-        // Drive auto-type queue if populated (CLI `tinytypehand type "..."`).
+        // Drive auto-type queue if populated (CLI `tappy type "..."`).
         if let Some(due) = self.next_auto_at {
             if now >= due {
                 if let Some(item) = self.auto_queue.pop_front() {
@@ -2111,16 +2119,13 @@ mod tests {
         let t0 = Instant::now();
         tw.set_hold_mode(true);
         // Place two stacked strips starting at the top edge.
-        tw.right_click_at(300.0, 100.0, 1440.0, 900.0, [0.5, 0.3, 1.0, 1.0], t0);
         tw.type_char('1', 300.0, 100.0, 1440.0, [0.5, 0.3, 1.0, 1.0], t0);
         tw.commit_line(t0);
 
-        tw.right_click_at(300.0, 100.0, 1440.0, 900.0, [0.5, 0.3, 1.0, 1.0], t0);
         tw.type_char('2', 300.0, 100.0, 1440.0, [0.5, 0.3, 1.0, 1.0], t0);
         tw.commit_line(t0);
 
-        // Right-clicking on the top row again must skip BOTH occupied rows.
-        tw.right_click_at(300.0, 100.0, 1440.0, 900.0, [0.5, 0.3, 1.0, 1.0], t0);
+        // Typing on the top row again must skip BOTH occupied rows.
         tw.type_char('3', 300.0, 100.0, 1440.0, [0.5, 0.3, 1.0, 1.0], t0);
 
         assert_eq!(tw.strips().len(), 3);
@@ -2220,12 +2225,10 @@ mod tests {
         let mut tw2 = TypewriterOverlay::new();
         tw2.set_hold_mode(true);
         tw2.set_font_scale(1.5);
-        tw2.right_click_at(300.0, 120.0, 1440.0, 900.0, [0.4, 0.7, 1.0, 1.0], t0);
         tw2.type_char('A', 300.0, 120.0, 1440.0, [0.4, 0.7, 1.0, 1.0], t0);
         tw2.commit_line(t0);
 
         tw2.set_font_scale(0.7);
-        tw2.right_click_at(300.0, 120.0, 1440.0, 900.0, [0.4, 0.7, 1.0, 1.0], t0);
         tw2.type_char('B', 300.0, 120.0, 1440.0, [0.4, 0.7, 1.0, 1.0], t0);
         let s0 = &tw2.strips()[0];
         let s1 = &tw2.strips()[1];
@@ -2291,5 +2294,27 @@ mod tests {
         tw.update(t, 0.016, 10.0, 10.0, 1440.0, 900.0, [0.4, 0.7, 1.0, 1.0]);
         assert!(!tw.strips()[0].hovered);
         assert!(tw.is_animating());
+    }
+
+    #[test]
+    fn strip_spawns_directly_where_hand_is_pointing() {
+        let t0 = Instant::now();
+        for scale in [1.0_f32, 1.5_f32] {
+            let mut tw = TypewriterOverlay::new();
+            tw.set_font_scale(scale);
+            tw.right_click_at(500.0, 420.0, 1440.0, 900.0, [0.4, 0.7, 1.0, 1.0], t0);
+            let s = &tw.strips()[0];
+            let caret_x = s.anchor_x + s.pad_x();
+            let center_y = s.anchor_y + s.strip_height() * 0.5;
+            assert!((caret_x - 500.0).abs() < 0.01, "scale={scale}: caret_x={caret_x}");
+            assert!((center_y - 420.0).abs() < 0.01, "scale={scale}: center_y={center_y}");
+
+            let mut tw2 = TypewriterOverlay::new();
+            tw2.set_font_scale(scale);
+            tw2.type_char('H', 640.0, 360.0, 1440.0, [0.4, 0.7, 1.0, 1.0], t0);
+            let s2 = &tw2.strips()[0];
+            assert!(((s2.anchor_x + s2.pad_x()) - 640.0).abs() < 0.01);
+            assert!(((s2.anchor_y + s2.strip_height() * 0.5) - 360.0).abs() < 0.01);
+        }
     }
 }

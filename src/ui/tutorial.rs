@@ -603,7 +603,7 @@ impl TutorialState {
                     draw_hero_badge(ui, store, thumbs);
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("Welcome to TinyTypeHand")
+                        RichText::new("Welcome to Tappy")
                             .size(18.0)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
@@ -626,7 +626,7 @@ impl TutorialState {
                     ui.vertical(|ui| {
                         ui.set_max_width(text_max);
                         ui.label(
-                            RichText::new("Welcome to TinyTypeHand")
+                            RichText::new("Welcome to Tappy")
                                 .size(18.0)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
@@ -650,7 +650,7 @@ impl TutorialState {
             if theme::warning_banner(
                 ui,
                 "First: Grant Accessibility Permission",
-                "Required so TinyTypeHand can intercept clicks, draw strokes, and hide the OS cursor.",
+                "Required so Tappy can intercept clicks, draw strokes, and hide the OS cursor.",
                 "Grant Permission…",
             ) {
                 actions.push(TutorialAction::RequestPermission);

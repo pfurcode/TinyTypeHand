@@ -9,7 +9,8 @@ pub enum HotKeyAction {
 }
 
 pub struct HotKeyController {
-    manager: GlobalHotKeyManager,
+    manager: Option<GlobalHotKeyManager>,
+    static_warning: Option<String>,
     toggle_hotkey: Option<HotKey>,
     clear_hotkey: Option<HotKey>,
     toggle_id: Option<u32>,
@@ -17,12 +18,92 @@ pub struct HotKeyController {
     warnings: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxHotKeyMode {
+    Wayland { hyprland: bool },
+    X11,
+    Unavailable,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_linux_hotkey_mode(
+    wayland_display: Option<&str>,
+    winit_backend: Option<&str>,
+    x11_display: Option<&str>,
+    hyprland_sig: Option<&str>,
+) -> LinuxHotKeyMode {
+    let forced_x11 = winit_backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("x11"));
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let has_x11 = x11_display.is_some_and(|v| !v.trim().is_empty());
+    let hyprland = hyprland_sig.is_some_and(|v| !v.trim().is_empty());
+
+    if has_wayland && !forced_x11 {
+        LinuxHotKeyMode::Wayland { hyprland }
+    } else if has_x11 {
+        LinuxHotKeyMode::X11
+    } else {
+        LinuxHotKeyMode::Unavailable
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn wayland_hotkey_note(hyprland: bool) -> String {
+    if hyprland {
+        "On Wayland/Hyprland, global shortcuts are managed by the compositor — bind `tappy toggle` and `tappy clear` in Hyprland (see hypr/tappy.lua or hypr/tappy.conf).".to_string()
+    } else {
+        "On Wayland, apps cannot grab global shortcuts directly — bind `tappy toggle` and `tappy clear` in your compositor shortcuts.".to_string()
+    }
+}
+
 impl HotKeyController {
     pub fn new(prefs: &Preferences) -> Result<Self, String> {
-        let manager =
-            GlobalHotKeyManager::new().map_err(|e| format!("hotkey manager init failed: {e}"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+            let winit_backend = std::env::var("WINIT_UNIX_BACKEND").ok();
+            let x11_display = std::env::var("DISPLAY").ok();
+            let hyprland_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+            match detect_linux_hotkey_mode(
+                wayland_display.as_deref(),
+                winit_backend.as_deref(),
+                x11_display.as_deref(),
+                hyprland_sig.as_deref(),
+            ) {
+                LinuxHotKeyMode::Wayland { hyprland } => {
+                    // On Wayland, `global-hotkey` only speaks X11 (`XGrabKey` via XWayland):
+                    // spawning it wastes a 50ms polling thread, stalls registration/Drop, and
+                    // grabs keys only for XWayland windows while never firing on native Wayland
+                    // surfaces. Skip X11 grabs and surface a clear compositor-bind note instead.
+                    let note = wayland_hotkey_note(hyprland);
+                    log::info!("{note}");
+                    let mut ctrl = Self {
+                        manager: None,
+                        static_warning: Some(note),
+                        toggle_hotkey: None,
+                        clear_hotkey: None,
+                        toggle_id: None,
+                        clear_id: None,
+                        warnings: Vec::new(),
+                    };
+                    ctrl.register_from_prefs(prefs);
+                    return Ok(ctrl);
+                }
+                LinuxHotKeyMode::Unavailable => {
+                    return Err("DISPLAY is not set; X11 global hotkeys unavailable".to_string());
+                }
+                LinuxHotKeyMode::X11 => {}
+            }
+        }
+
+        let manager = match std::panic::catch_unwind(GlobalHotKeyManager::new) {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => return Err(format!("hotkey manager init failed: {e}")),
+            Err(_) => return Err("hotkey manager init panicked".to_string()),
+        };
         let mut ctrl = Self {
-            manager,
+            manager: Some(manager),
+            static_warning: None,
             toggle_hotkey: None,
             clear_hotkey: None,
             toggle_id: None,
@@ -34,13 +115,20 @@ impl HotKeyController {
     }
 
     pub fn unregister_all(&mut self) {
+        let Some(ref manager) = self.manager else {
+            self.toggle_hotkey = None;
+            self.clear_hotkey = None;
+            self.toggle_id = None;
+            self.clear_id = None;
+            return;
+        };
         if let Some(hk) = self.toggle_hotkey.take() {
-            if let Err(e) = self.manager.unregister(hk) {
+            if let Err(e) = manager.unregister(hk) {
                 log::warn!("Failed to unregister toggle hotkey: {e}");
             }
         }
         if let Some(hk) = self.clear_hotkey.take() {
-            if let Err(e) = self.manager.unregister(hk) {
+            if let Err(e) = manager.unregister(hk) {
                 log::warn!("Failed to unregister clear hotkey: {e}");
             }
         }
@@ -54,6 +142,14 @@ impl HotKeyController {
         self.unregister_all();
         self.warnings.clear();
 
+        if let Some(ref note) = self.static_warning {
+            self.warnings.push(note.clone());
+        }
+
+        let Some(ref manager) = self.manager else {
+            return;
+        };
+
         let plan = plan_registrations(&prefs.toggle_shortcut, &prefs.clear_shortcut);
         for w in plan.warnings {
             log::warn!("{w}");
@@ -61,7 +157,7 @@ impl HotKeyController {
         }
 
         if let Some(hk) = plan.toggle {
-            match self.manager.register(hk) {
+            match manager.register(hk) {
                 Ok(()) => {
                     self.toggle_id = Some(hk.id());
                     self.toggle_hotkey = Some(hk);
@@ -78,7 +174,7 @@ impl HotKeyController {
         }
 
         if let Some(hk) = plan.clear {
-            match self.manager.register(hk) {
+            match manager.register(hk) {
                 Ok(()) => {
                     self.clear_id = Some(hk.id());
                     self.clear_hotkey = Some(hk);
@@ -100,6 +196,9 @@ impl HotKeyController {
     }
 
     pub fn poll_actions(&self) -> Vec<HotKeyAction> {
+        if self.manager.is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
             if ev.state != HotKeyState::Pressed {
@@ -578,5 +677,45 @@ mod tests {
         assert!(!is_valid_shortcut(&bad));
         assert!(shortcut_to_hotkey(&bad).is_none());
         assert!(normalize_shortcut(&bad).is_none());
+    }
+
+    #[test]
+    fn linux_hotkey_mode_detection_handles_wayland_hyprland_x11_and_headless() {
+        // Native Hyprland Wayland (even when XWayland sets DISPLAY) skips X11 grabs.
+        assert_eq!(
+            detect_linux_hotkey_mode(Some("wayland-1"), None, Some(":0"), Some("sig123")),
+            LinuxHotKeyMode::Wayland { hyprland: true }
+        );
+        // Non-Hyprland Wayland compositor.
+        assert_eq!(
+            detect_linux_hotkey_mode(Some("wayland-0"), None, None, None),
+            LinuxHotKeyMode::Wayland { hyprland: false }
+        );
+        // Explicitly forcing X11 via WINIT_UNIX_BACKEND=x11 uses X11 hotkeys when DISPLAY exists.
+        assert_eq!(
+            detect_linux_hotkey_mode(Some("wayland-1"), Some("x11"), Some(":0"), Some("sig123")),
+            LinuxHotKeyMode::X11
+        );
+        // Pure X11 session.
+        assert_eq!(
+            detect_linux_hotkey_mode(None, None, Some(":0"), None),
+            LinuxHotKeyMode::X11
+        );
+        // Headless / TTY session without Wayland or X11.
+        assert_eq!(
+            detect_linux_hotkey_mode(None, None, None, None),
+            LinuxHotKeyMode::Unavailable
+        );
+        assert_eq!(
+            detect_linux_hotkey_mode(Some(""), Some("x11"), Some("  "), None),
+            LinuxHotKeyMode::Unavailable
+        );
+
+        let hypr_note = wayland_hotkey_note(true);
+        assert!(hypr_note.contains("tappy toggle"));
+        assert!(hypr_note.contains("hypr/tappy.lua"));
+        let wl_note = wayland_hotkey_note(false);
+        assert!(wl_note.contains("tappy toggle"));
+        assert!(!wl_note.contains("hypr/tappy.lua"));
     }
 }

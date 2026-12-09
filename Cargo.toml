@@ -1,10 +1,10 @@
 [package]
-name = "tinytypehand"
+name = "tappy"
 version = "0.1.0"
 edition = "2021"
 description = "A multiplatform Rust screen pointer, annotation, and live mechanical typewriter overlay — a tiny hand on a stick that points, taps, draws, and types on your screen."
 license = "MIT"
-repository = "https://github.com/pfurcode/TinyTypeHand"
+repository = "https://github.com/pfurcode/tappy"
 
 [dependencies]
 winit = "0.30"

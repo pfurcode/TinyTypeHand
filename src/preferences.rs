@@ -608,18 +608,18 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn app_data_dir() -> PathBuf {
-        if let Some(dirs) = ProjectDirs::from("dev", "tinytypehand", "TinyTypeHand") {
+        if let Some(dirs) = ProjectDirs::from("dev", "tappy", "Tappy") {
             dirs.data_local_dir().to_path_buf()
         } else {
-            PathBuf::from(".tinytypehand")
+            PathBuf::from(".tappy")
         }
     }
 
     pub fn config_path() -> PathBuf {
-        if let Some(dirs) = ProjectDirs::from("dev", "tinytypehand", "TinyTypeHand") {
+        if let Some(dirs) = ProjectDirs::from("dev", "tappy", "Tappy") {
             dirs.config_dir().join("preferences.json")
         } else {
-            PathBuf::from(".tinytypehand/preferences.json")
+            PathBuf::from(".tappy/preferences.json")
         }
     }
 
@@ -864,7 +864,7 @@ mod tests {
     fn temp_prefs_path(label: &str) -> PathBuf {
         let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
-            .join(format!("tinytypehand_prefs_test_{}_{}_{}", label, std::process::id(), seq))
+            .join(format!("tappy_prefs_test_{}_{}_{}", label, std::process::id(), seq))
             .join("preferences.json")
     }
 

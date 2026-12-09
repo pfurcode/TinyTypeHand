@@ -142,8 +142,11 @@ fn compute_toolbar_rect_scaled(
     Rect::new(x, y, w, h)
 }
 
-/// Up to ~1 s of 50 ms retries for Hyprland to accept the toolbar position.
+/// Up to ~1 s of 50 ms retries for Hyprland to accept window placement after mapping.
 const TOOLBAR_PLACE_RETRIES: u8 = 20;
+#[cfg(target_os = "linux")]
+const OVERLAY_PLACE_RETRIES: u8 = 20;
+const PLACE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn compute_toolbar_rect(screen: Rect, desired_w: f64, desired_h: f64) -> Rect {
@@ -379,7 +382,7 @@ fn screen_key(frame: Rect) -> (i32, i32, i32, i32) {
     )
 }
 
-pub struct TinyTypeHandApp {
+pub struct TappyApp {
     prefs: Preferences,
     assets: AssetStore,
     audio: TapSound,
@@ -416,6 +419,15 @@ pub struct TinyTypeHandApp {
     windows_resnap_needed: bool,
     /// Re-send the toolbar position after it renders until Hyprland has applied it.
     toolbar_place_retries: u8,
+    next_toolbar_place_check: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    overlay_place_retries: u8,
+    #[cfg(target_os = "linux")]
+    overlay_needs_focus: bool,
+    #[cfg(target_os = "linux")]
+    next_overlay_place_check: Option<Instant>,
+    has_resumed: bool,
+    was_over_toolbar: bool,
     cached_frame_period: Duration,
 
     active: bool,
@@ -458,7 +470,7 @@ pub struct TinyTypeHandApp {
     startup_command: Option<Command>,
 }
 
-impl TinyTypeHandApp {
+impl TappyApp {
     pub fn new(startup_command: Option<Command>) -> Self {
         let prefs = Preferences::load();
         let assets = AssetStore::new();
@@ -533,6 +545,15 @@ impl TinyTypeHandApp {
             next_gpu_retry_at: None,
             windows_resnap_needed: false,
             toolbar_place_retries: 0,
+            next_toolbar_place_check: None,
+            #[cfg(target_os = "linux")]
+            overlay_place_retries: 0,
+            #[cfg(target_os = "linux")]
+            overlay_needs_focus: false,
+            #[cfg(target_os = "linux")]
+            next_overlay_place_check: None,
+            has_resumed: false,
+            was_over_toolbar: false,
             cached_frame_period: BUSY_MAILBOX_INTERVAL,
             active: false,
             click_through: false,
@@ -1012,7 +1033,7 @@ impl TinyTypeHandApp {
         ));
     }
 
-    fn export_png(&mut self, path_opt: Option<String>) {
+    fn export_png(&mut self, path_opt: Option<String>, event_loop: &ActiveEventLoop) {
         if self.ink.strokes.is_empty() && self.typewriter.export_strips().is_empty() {
             self.show_toast("Nothing on canvas to export");
             return;
@@ -1026,36 +1047,55 @@ impl TinyTypeHandApp {
             if was_active {
                 self.input_hook.set_active(false);
                 platform::show_cursor();
-                // Hide topmost overlay/toolbar while the native Save dialog is open so the
-                // Win32 IFileSaveDialog can never open trapped behind the topmost overlay.
-                if let Some(ref win) = self.overlay_window {
-                    win.set_visible(false);
-                }
-                if let Some(ref tb) = self.toolbar_window {
-                    tb.window.set_visible(false);
+                // Hide (or unmap on Wayland) topmost overlay/toolbar while the native Save dialog
+                // is open so the dialog can never open trapped behind or blocked by the overlay.
+                if platform::is_wayland() {
+                    self.destroy_toolbar_window(false);
+                    self.destroy_overlay_window();
+                } else {
+                    if let Some(ref win) = self.overlay_window {
+                        win.set_visible(false);
+                    }
+                    if let Some(ref tb) = self.toolbar_window {
+                        tb.window.set_visible(false);
+                    }
                 }
             }
             let mut dialog = rfd::FileDialog::new()
                 .add_filter("PNG Image", &["png"])
-                .set_file_name("tinytypehand-board.png");
+                .set_file_name("tappy-board.png");
             if let Some(dir) = default_export_dir() {
                 dialog = dialog.set_directory(dir);
             }
             let picked = dialog.save_file();
             if was_active {
+                if platform::is_wayland() {
+                    self.ensure_overlay_window(event_loop);
+                }
                 if let Some(ref win) = self.overlay_window {
                     win.set_visible(true);
                     platform::configure_overlay_window(win);
                     platform::position_overlay_window(win, self.current_screen.frame);
-                    platform::set_overlay_click_through(win, self.click_through || self.normal_cursor);
+                    platform::set_overlay_click_through(
+                        win,
+                        self.click_through || self.normal_cursor,
+                    );
+                    if platform::is_wayland() {
+                        win.set_cursor_visible(self.normal_cursor || self.click_through);
+                    }
                     win.request_redraw();
                 }
+                self.arm_hyprland_overlay_sync(true);
                 if was_toolbar_visible {
+                    if platform::is_wayland() {
+                        self.ensure_toolbar_window(event_loop);
+                    }
                     if let Some(ref tb) = self.toolbar_window {
                         tb.window.set_visible(true);
                         platform::configure_toolbar_window(&tb.window);
                         platform::position_toolbar_window(&tb.window, self.toolbar_rect);
                         self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+                        self.next_toolbar_place_check = None;
                         platform::set_window_capture_excluded(
                             &tb.window,
                             self.prefs.hide_toolbar_from_capture,
@@ -1401,8 +1441,139 @@ impl TinyTypeHandApp {
         }
     }
 
+    fn destroy_overlay_window(&mut self) {
+        // Drop `OverlayRenderer` (and its `wgpu::Surface`) BEFORE dropping the `winit::Window`
+        // so the Vulkan/EGL surface is always destroyed while the underlying `wl_surface` is alive.
+        self.overlay_renderer = None;
+        self.overlay_window = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.overlay_place_retries = 0;
+            self.overlay_needs_focus = false;
+            self.next_overlay_place_check = None;
+        }
+    }
+
+    fn destroy_toolbar_window(&mut self, refocus_overlay: bool) {
+        if let Some(ref tb) = self.toolbar_window {
+            if self.toolbar_focusable {
+                platform::set_toolbar_focusable(&tb.window, false);
+            }
+            platform::set_toolbar_click_through(&tb.window, true);
+            platform::release_hidden_window_input(&tb.window);
+        }
+        self.toolbar_window = None;
+        // Clear egui TextureHandles bound to the dropped EguiWindow's Context so recreating the
+        // toolbar re-uploads thumbnails cleanly.
+        self.toolbar_ui.thumbs.clear();
+        self.toolbar_focusable = false;
+        self.toolbar_place_retries = 0;
+        self.next_toolbar_place_check = None;
+        self.toolbar_repaint_at = None;
+        #[cfg(target_os = "linux")]
+        if refocus_overlay
+            && self.active
+            && self.overlay_window.is_some()
+            && platform::is_wayland()
+            && platform::hyprland::is_hyprland()
+        {
+            platform::hyprland::focus_window("tappy-overlay");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = refocus_overlay;
+    }
+
+    fn close_settings_window(&mut self) {
+        if platform::is_wayland() {
+            // `set_visible(false)` is a no-op on Wayland; destroy the surface to unmap it cleanly.
+            self.settings_window = None;
+            self.settings_ui.thumbs.clear();
+        } else if let Some(ref sw) = self.settings_window {
+            sw.window.set_visible(false);
+        }
+        self.settings_visible = false;
+        self.settings_repaint_at = None;
+    }
+
+    fn raise_toolbar_above_overlay_if_visible(&self) {
+        #[cfg(target_os = "linux")]
+        if self.toolbar_visible
+            && self.toolbar_window.is_some()
+            && platform::is_wayland()
+            && platform::hyprland::is_hyprland()
+        {
+            platform::hyprland::raise_window("tappy-toolbar");
+        }
+    }
+
+    fn arm_hyprland_overlay_sync(&mut self, focus: bool) {
+        #[cfg(target_os = "linux")]
+        if platform::is_wayland() && platform::hyprland::is_hyprland() {
+            self.overlay_place_retries = OVERLAY_PLACE_RETRIES;
+            self.next_overlay_place_check = None;
+            if focus {
+                self.overlay_needs_focus = true;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = focus;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tick_hyprland_overlay_sync(&mut self, now: Instant) {
+        if !self.active
+            || self.overlay_window.is_none()
+            || !platform::is_wayland()
+            || !platform::hyprland::is_hyprland()
+            || (self.overlay_place_retries == 0 && !self.overlay_needs_focus)
+        {
+            return;
+        }
+        if self.next_overlay_place_check.is_some_and(|at| now < at) {
+            return;
+        }
+        let Some(state) = platform::hyprland::window_state("tappy-overlay") else {
+            if self.overlay_place_retries > 0 {
+                self.overlay_place_retries -= 1;
+                self.next_overlay_place_check = now.checked_add(PLACE_RETRY_INTERVAL);
+            } else {
+                self.overlay_needs_focus = false;
+                self.next_overlay_place_check = None;
+            }
+            return;
+        };
+        if state.floating == Some(false) {
+            platform::hyprland::reinstall_runtime_window_rules_after_reload();
+        }
+        let frame = self.current_screen.frame;
+        if !state.matches_origin(frame) {
+            platform::hyprland::place_window(
+                "tappy-overlay",
+                frame.x,
+                frame.y,
+                Some(frame.width),
+                Some(frame.height),
+            );
+            platform::hyprland::raise_window("tappy-overlay");
+            if self.overlay_place_retries > 0 {
+                self.overlay_place_retries -= 1;
+                self.next_overlay_place_check = now.checked_add(PLACE_RETRY_INTERVAL);
+            } else {
+                self.next_overlay_place_check = None;
+            }
+        } else {
+            self.overlay_place_retries = 0;
+            self.next_overlay_place_check = None;
+        }
+        if self.overlay_needs_focus {
+            self.overlay_needs_focus = false;
+            platform::hyprland::focus_window("tappy-overlay");
+        }
+        self.raise_toolbar_above_overlay_if_visible();
+    }
+
     fn ensure_overlay_window(&mut self, event_loop: &ActiveEventLoop) {
-        if self.overlay_window.is_some() {
+        if self.overlay_window.is_some() && self.overlay_renderer.is_some() {
             return;
         }
         let (cx, cy) = platform::cursor_position();
@@ -1410,7 +1581,7 @@ impl TinyTypeHandApp {
         self.current_screen = screen;
 
         let attrs = WindowAttributes::default()
-            .with_title("TinyTypeHand Overlay")
+            .with_title("Tappy Overlay")
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -1444,13 +1615,13 @@ impl TinyTypeHandApp {
             use winit::platform::x11::WindowAttributesExtX11;
             let attrs = WindowAttributesExtWayland::with_name(
                 attrs,
-                "tinytypehand-overlay",
-                "tinytypehand-overlay",
+                "tappy-overlay",
+                "tappy-overlay",
             );
             WindowAttributesExtX11::with_name(
                 attrs,
-                "tinytypehand-overlay",
-                "tinytypehand-overlay",
+                "tappy-overlay",
+                "tappy-overlay",
             )
         };
 
@@ -1467,10 +1638,26 @@ impl TinyTypeHandApp {
         }
         platform::configure_overlay_window(&win);
         platform::position_overlay_window(&win, screen.frame);
+        self.raise_toolbar_above_overlay_if_visible();
         let win = Arc::new(win);
         let phys = win.inner_size();
 
-        if self.gpu.is_none() {
+        if let Some(ref gpu) = self.gpu {
+            if self.overlay_renderer.is_none() {
+                match gpu.instance.create_surface(win.clone()) {
+                    Ok(surface) => {
+                        let sf = win.scale_factor() as f32;
+                        let renderer =
+                            OverlayRenderer::new(gpu, surface, phys.width, phys.height, sf);
+                        self.overlay_renderer = Some(renderer);
+                    }
+                    Err(e) => {
+                        log::error!("Failed to create overlay GPU surface: {e}");
+                        return;
+                    }
+                }
+            }
+        } else {
             match GpuContext::new_for_window(win.clone()) {
                 Ok((gpu, surface)) => {
                     let sf = win.scale_factor() as f32;
@@ -1503,7 +1690,7 @@ impl TinyTypeHandApp {
         let rect = compute_toolbar_rect_scaled(work, tw as f64, th as f64, coord_scale);
 
         let attrs = WindowAttributes::default()
-            .with_title("TinyTypeHand Toolbar")
+            .with_title("Tappy Toolbar")
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -1537,13 +1724,13 @@ impl TinyTypeHandApp {
             use winit::platform::x11::WindowAttributesExtX11;
             let attrs = WindowAttributesExtWayland::with_name(
                 attrs,
-                "tinytypehand-toolbar",
-                "tinytypehand-toolbar",
+                "tappy-toolbar",
+                "tappy-toolbar",
             );
             WindowAttributesExtX11::with_name(
                 attrs,
-                "tinytypehand-toolbar",
-                "tinytypehand-toolbar",
+                "tappy-toolbar",
+                "tappy-toolbar",
             )
         };
 
@@ -1595,6 +1782,10 @@ impl TinyTypeHandApp {
                         .set_outer_position(LogicalPosition::new(new_rect.x, new_rect.y));
                 }
                 platform::position_toolbar_window(&tb.window, new_rect);
+                if self.toolbar_visible {
+                    self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+                    self.next_toolbar_place_check = None;
+                }
             }
         }
     }
@@ -1606,7 +1797,13 @@ impl TinyTypeHandApp {
 
     fn open_settings(&mut self, event_loop: &ActiveEventLoop) {
         self.deactivate(true);
-        self.ensure_overlay_window(event_loop);
+        #[cfg(target_os = "linux")]
+        if platform::hyprland::is_hyprland() {
+            platform::hyprland::ensure_runtime_window_rules();
+        }
+        if !platform::is_wayland() {
+            self.ensure_overlay_window(event_loop);
+        }
         if let Some(ref sw) = self.settings_window {
             sw.window.set_minimized(false);
             sw.window.set_visible(true);
@@ -1615,9 +1812,8 @@ impl TinyTypeHandApp {
             self.settings_visible = true;
             return;
         }
-        let Some(ref gpu) = self.gpu else { return };
         let attrs = WindowAttributes::default()
-            .with_title("TinyTypeHand Settings")
+            .with_title("Tappy Settings")
             .with_inner_size(LogicalSize::new(820.0, 580.0))
             .with_min_inner_size(LogicalSize::new(680.0, 480.0))
             .with_theme(Some(Theme::Dark))
@@ -1629,21 +1825,38 @@ impl TinyTypeHandApp {
             use winit::platform::x11::WindowAttributesExtX11;
             let attrs = WindowAttributesExtWayland::with_name(
                 attrs,
-                "tinytypehand-settings",
-                "tinytypehand-settings",
+                "tappy-settings",
+                "tappy-settings",
             );
             WindowAttributesExtX11::with_name(
                 attrs,
-                "tinytypehand-settings",
-                "tinytypehand-settings",
+                "tappy-settings",
+                "tappy-settings",
             )
         };
         if let Ok(win) = event_loop.create_window(attrs) {
-            if let Ok(egui_win) = EguiWindow::new(gpu, Arc::new(win), false) {
-                egui_win.window.focus_window();
-                egui_win.window.request_redraw();
-                self.settings_window = Some(egui_win);
-                self.settings_visible = true;
+            let win = Arc::new(win);
+            if self.gpu.is_none() {
+                match GpuContext::new_for_window(win.clone()) {
+                    Ok((gpu, surface)) => {
+                        // Drop the temporary bootstrap surface before `EguiWindow::new` creates
+                        // its own surface for `win` (required by Vulkan/Wayland).
+                        drop(surface);
+                        self.gpu = Some(gpu);
+                    }
+                    Err(e) => {
+                        log::error!("Failed to init GPU context for settings window: {e}");
+                        return;
+                    }
+                }
+            }
+            if let Some(ref gpu) = self.gpu {
+                if let Ok(egui_win) = EguiWindow::new(gpu, win, false) {
+                    egui_win.window.focus_window();
+                    egui_win.window.request_redraw();
+                    self.settings_window = Some(egui_win);
+                    self.settings_visible = true;
+                }
             }
         }
     }
@@ -1653,17 +1866,21 @@ impl TinyTypeHandApp {
             return;
         }
         if self.settings_visible {
-            if let Some(ref sw) = self.settings_window {
-                sw.window.set_visible(false);
-            }
-            self.settings_visible = false;
+            self.close_settings_window();
+        }
+        #[cfg(target_os = "linux")]
+        if platform::hyprland::is_hyprland() {
+            platform::hyprland::ensure_runtime_window_rules();
         }
         self.ensure_overlay_window(event_loop);
-        self.ensure_toolbar_window(event_loop);
+        if !platform::is_wayland() {
+            self.ensure_toolbar_window(event_loop);
+        }
 
         self.active = true;
         self.click_through = false;
         self.normal_cursor = false;
+        self.was_over_toolbar = false;
         self.down_point = None;
         self.erasing_drag = false;
         self.last_erase_point = None;
@@ -1698,6 +1915,7 @@ impl TinyTypeHandApp {
         self.last_cursor = (cx, cy);
         self.still_since = Instant::now();
         self.reposition_for_screen(platform::active_screen_for_cursor(cx, cy));
+        self.update_toolbar_layout();
 
         platform::hide_cursor();
         if let Some(ref win) = self.overlay_window {
@@ -1710,6 +1928,8 @@ impl TinyTypeHandApp {
             }
             win.request_redraw();
         }
+        self.arm_hyprland_overlay_sync(true);
+        self.raise_toolbar_above_overlay_if_visible();
 
         self.toolbar_reveal_until = Instant::now() + Duration::from_secs(3);
         if installed && !self.prefs.first_run_hint_shown {
@@ -1745,6 +1965,7 @@ impl TinyTypeHandApp {
         self.active = false;
         self.click_through = false;
         self.normal_cursor = false;
+        self.was_over_toolbar = false;
         self.eraser_active = false;
         self.down_point = None;
         self.erasing_drag = false;
@@ -1752,6 +1973,8 @@ impl TinyTypeHandApp {
         self.hovered_stroke_index = None;
         self.last_pass_through = None;
         self.toolbar_repaint_at = None;
+        self.toolbar_place_retries = 0;
+        self.next_toolbar_place_check = None;
         self.overlay_occluded = false;
         self.was_busy = false;
         #[cfg(target_os = "linux")]
@@ -1776,22 +1999,27 @@ impl TinyTypeHandApp {
             self.typewriter.clear();
             self.autosave_dirty_since = None;
         }
-        if let Some(ref win) = self.overlay_window {
-            platform::set_overlay_click_through(win, false);
-            if platform::is_wayland() {
-                win.set_cursor_visible(true);
+        if platform::is_wayland() {
+            // Wayland `set_visible(false)` is a no-op; destroy both overlay and toolbar surfaces
+            // (keeping `self.gpu` alive) so inactive state leaves zero mapped surfaces, zero
+            // frozen frames, and 100% native click-through to all other apps.
+            self.destroy_toolbar_window(false);
+            self.destroy_overlay_window();
+        } else {
+            if let Some(ref win) = self.overlay_window {
+                platform::set_overlay_click_through(win, false);
+                win.set_visible(false);
+                platform::release_hidden_window_input(win);
             }
-            win.set_visible(false);
-            platform::release_hidden_window_input(win);
-        }
-        if let Some(ref tb) = self.toolbar_window {
-            if self.toolbar_focusable {
-                platform::set_toolbar_focusable(&tb.window, false);
-                self.toolbar_focusable = false;
+            if let Some(ref tb) = self.toolbar_window {
+                if self.toolbar_focusable {
+                    platform::set_toolbar_focusable(&tb.window, false);
+                    self.toolbar_focusable = false;
+                }
+                platform::set_toolbar_click_through(&tb.window, true);
+                tb.window.set_visible(false);
+                platform::release_hidden_window_input(&tb.window);
             }
-            platform::set_toolbar_click_through(&tb.window, true);
-            tb.window.set_visible(false);
-            platform::release_hidden_window_input(&tb.window);
         }
         self.toolbar_visible = false;
         self.toolbar_ui.close_trays();
@@ -1930,10 +2158,12 @@ impl TinyTypeHandApp {
             }
             platform::position_overlay_window(win, screen.frame);
         }
+        self.arm_hyprland_overlay_sync(false);
         self.overlay_dirty = true;
         self.toolbar_dirty = true;
         self.refresh_target_frame_period();
         self.update_toolbar_layout();
+        self.raise_toolbar_above_overlay_if_visible();
     }
 
     fn handle_command(&mut self, cmd: Command, event_loop: &ActiveEventLoop) {
@@ -1980,7 +2210,7 @@ impl TinyTypeHandApp {
                 self.prev_focus_stop();
             }
             Command::ClearStops => self.clear_focus_stops(),
-            Command::ExportPng(path) => self.export_png(path),
+            Command::ExportPng(path) => self.export_png(path, event_loop),
             Command::Eraser(opt) => {
                 let next = opt.unwrap_or(!self.eraser_active);
                 self.set_eraser(next);
@@ -2196,6 +2426,11 @@ impl TinyTypeHandApp {
                         EscapeAction::CloseTrays => {
                             self.toolbar_ui.close_trays();
                             self.toolbar_dirty = true;
+                            #[cfg(target_os = "linux")]
+                            if platform::is_wayland() && platform::hyprland::is_hyprland() {
+                                platform::hyprland::focus_window("tappy-overlay");
+                                self.raise_toolbar_above_overlay_if_visible();
+                            }
                         }
                         EscapeAction::CancelTyping => {
                             if self.typewriter.cancel_typing() {
@@ -2301,13 +2536,15 @@ impl TinyTypeHandApp {
         }
     }
 
-    fn tick_active(&mut self) -> FramePacing {
+    fn tick_active(&mut self, event_loop: &ActiveEventLoop) -> FramePacing {
         let now = Instant::now();
         if detect_sleep_wake_gap(self.last_active_tick, now) {
             self.handle_sleep_wake(now);
         } else {
             self.last_active_tick = now;
         }
+        #[cfg(target_os = "linux")]
+        self.tick_hyprland_overlay_sync(now);
         self.input_hook
             .set_typing_mode(self.typewriter.has_typing_strip());
         self.process_input_events();
@@ -2433,7 +2670,25 @@ impl TinyTypeHandApp {
         if should_show_toolbar != self.toolbar_visible {
             self.toolbar_visible = should_show_toolbar;
             self.toolbar_dirty = true;
-            if let Some(ref tb) = self.toolbar_window {
+            if platform::is_wayland() {
+                if should_show_toolbar {
+                    self.ensure_toolbar_window(event_loop);
+                    if let Some(ref tb) = self.toolbar_window {
+                        tb.window.set_visible(true);
+                        platform::configure_toolbar_window(&tb.window);
+                        platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                        self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+                        self.next_toolbar_place_check = None;
+                        platform::set_window_capture_excluded(
+                            &tb.window,
+                            self.prefs.hide_toolbar_from_capture,
+                        );
+                        tb.window.request_redraw();
+                    }
+                } else {
+                    self.destroy_toolbar_window(true);
+                }
+            } else if let Some(ref tb) = self.toolbar_window {
                 if !should_show_toolbar {
                     platform::set_toolbar_click_through(&tb.window, true);
                 }
@@ -2445,6 +2700,7 @@ impl TinyTypeHandApp {
                     platform::configure_toolbar_window(&tb.window);
                     platform::position_toolbar_window(&tb.window, self.toolbar_rect);
                     self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+                    self.next_toolbar_place_check = None;
                     platform::set_window_capture_excluded(
                         &tb.window,
                         self.prefs.hide_toolbar_from_capture,
@@ -2475,6 +2731,10 @@ impl TinyTypeHandApp {
         let interacting = platform::interact_modifier_held(self.prefs.interact_key);
         let over_toolbar = self.toolbar_visible
             && interactive_rects.iter().any(|r| r.contains(cx, cy));
+        if over_toolbar && !self.was_over_toolbar {
+            self.raise_toolbar_above_overlay_if_visible();
+        }
+        self.was_over_toolbar = over_toolbar;
         if let Some(ref tb) = self.toolbar_window {
             // Keep transparent corners/margins of the toolbar HWND click-through on Windows so
             // the classic arrow cursor ONLY appears directly on the dark pill / open tray.
@@ -2499,6 +2759,8 @@ impl TinyTypeHandApp {
                 );
                 if platform::is_wayland() {
                     win.set_cursor_visible(want_normal || self.click_through);
+                    // Request a redraw so the updated Wayland input region commits immediately.
+                    win.request_redraw();
                 }
             }
         } else if !self.normal_cursor
@@ -2549,6 +2811,11 @@ impl TinyTypeHandApp {
                 pacing.wait_interval =
                     clamp_wait_for_deadline(pacing.wait_interval, Some(at), now);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if self.overlay_place_retries > 0 || self.overlay_needs_focus {
+            pacing.wait_interval =
+                clamp_wait_for_deadline(pacing.wait_interval, self.next_overlay_place_check, now);
         }
         if pacing.request_overlay_redraw {
             if let Some(ref win) = self.overlay_window {
@@ -2730,6 +2997,11 @@ impl TinyTypeHandApp {
             // Re-mark dirty so skipped frames (e.g. UAC / Win+L / RDP surface recovery) retry
             // immediately even when the pointer is stationary.
             self.overlay_dirty = true;
+        } else {
+            #[cfg(target_os = "linux")]
+            if self.overlay_place_retries > 0 || self.overlay_needs_focus {
+                self.tick_hyprland_overlay_sync(Instant::now());
+            }
         }
     }
 
@@ -2764,14 +3036,31 @@ impl TinyTypeHandApp {
             }
         }
         if self.toolbar_place_retries > 0 {
-            if platform::toolbar_window_placed(self.toolbar_rect) {
-                self.toolbar_place_retries = 0;
-            } else {
-                self.toolbar_place_retries -= 1;
-                if let Some(ref tb) = self.toolbar_window {
-                    platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+            let now = Instant::now();
+            if self.next_toolbar_place_check.is_none_or(|at| now >= at) {
+                if platform::toolbar_window_placed(self.toolbar_rect) {
+                    self.toolbar_place_retries = 0;
+                    self.next_toolbar_place_check = None;
+                    self.raise_toolbar_above_overlay_if_visible();
+                } else {
+                    self.toolbar_place_retries -= 1;
+                    if let Some(ref tb) = self.toolbar_window {
+                        platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                    }
+                    let next = now.checked_add(PLACE_RETRY_INTERVAL);
+                    self.next_toolbar_place_check = next;
+                    if let Some(next_at) = next {
+                        self.toolbar_repaint_at = Some(match self.toolbar_repaint_at {
+                            Some(cur) if cur < next_at => cur,
+                            _ => next_at,
+                        });
+                    }
                 }
-                self.toolbar_repaint_at = Instant::now().checked_add(Duration::from_millis(50));
+            } else if let Some(next_at) = self.next_toolbar_place_check {
+                self.toolbar_repaint_at = Some(match self.toolbar_repaint_at {
+                    Some(cur) if cur < next_at => cur,
+                    _ => next_at,
+                });
             }
         }
         let next_trays = (
@@ -2785,6 +3074,7 @@ impl TinyTypeHandApp {
             self.toolbar_dirty = true;
         }
 
+        let had_actions = !actions.is_empty();
         for action in actions {
             match action {
                 ToolbarAction::PickStyle(id) => self.pick_style(&id),
@@ -2834,6 +3124,22 @@ impl TinyTypeHandApp {
                 ToolbarAction::Exit => self.deactivate(true),
             }
         }
+        // After clicking a toolbar button on Hyprland (unless editing a board name or exporting),
+        // return keyboard focus to the overlay so typing, shortcuts, and Esc work seamlessly,
+        // while immediately re-raising the toolbar above it so subsequent toolbar clicks still work.
+        #[cfg(target_os = "linux")]
+        if had_actions
+            && self.active
+            && !self.toolbar_ui.boards_tray_open
+            && !self.pending_export_png
+            && platform::is_wayland()
+            && platform::hyprland::is_hyprland()
+        {
+            platform::hyprland::focus_window("tappy-overlay");
+            self.raise_toolbar_above_overlay_if_visible();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = had_actions;
     }
 
     #[cfg(target_os = "linux")]
@@ -2859,6 +3165,9 @@ impl TinyTypeHandApp {
                         .push_event(InputEvent::MouseDragged { x: gx, y: gy });
                 }
             }
+            WindowEvent::Focused(true) => {
+                self.raise_toolbar_above_overlay_if_visible();
+            }
             WindowEvent::Focused(false) => {
                 self.wayland_input.reset_on_focus_loss();
                 platform::update_wayland_modifiers(false, false, false, false);
@@ -2868,6 +3177,7 @@ impl TinyTypeHandApp {
                 let (gx, gy) = self.last_cursor;
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        self.raise_toolbar_above_overlay_if_visible();
                         self.wayland_input.double_shift.interrupt();
                         self.wayland_input.left_down = true;
                         if !self.click_through {
@@ -2886,6 +3196,7 @@ impl TinyTypeHandApp {
                         }
                     }
                     (MouseButton::Right, ElementState::Pressed) => {
+                        self.raise_toolbar_above_overlay_if_visible();
                         self.wayland_input.double_shift.interrupt();
                         if !self.click_through {
                             self.input_hook
@@ -2923,7 +3234,8 @@ impl TinyTypeHandApp {
                 if !self.click_through {
                     let interact = platform::interact_modifier_held(self.prefs.interact_key);
                     if let Some(ref win) = self.overlay_window {
-                        platform::set_overlay_click_through(win, interact);
+                        platform::set_overlay_click_through(win, self.normal_cursor || interact);
+                        win.request_redraw();
                     }
                 }
             }
@@ -3115,10 +3427,7 @@ impl TinyTypeHandApp {
                         self.prefs.tutorial_seen = true;
                         self.prefs.save();
                     }
-                    if let Some(ref sw) = self.settings_window {
-                        sw.window.set_visible(false);
-                    }
-                    self.settings_visible = false;
+                    self.close_settings_window();
                     self.activate(event_loop);
                 }
                 SettingsAction::ResetAll => {
@@ -3130,7 +3439,7 @@ impl TinyTypeHandApp {
     }
 }
 
-impl ApplicationHandler for TinyTypeHandApp {
+impl ApplicationHandler for TappyApp {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         // Release any active drag/press, stop high-res timers, and flush pending autosave
         // before OS suspension so sleep/wake never leaves stuck buttons or lost boards.
@@ -3148,7 +3457,8 @@ impl ApplicationHandler for TinyTypeHandApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let first_resume = self.overlay_window.is_none();
+        let first_resume = !self.has_resumed;
+        self.has_resumed = true;
         if first_resume {
             platform::prepare_for_windows();
         }
@@ -3175,7 +3485,11 @@ impl ApplicationHandler for TinyTypeHandApp {
                 Err(e) => log::warn!("Global hotkeys unavailable: {e}"),
             }
         }
-        self.ensure_overlay_window(event_loop);
+        // On Wayland, never create an invisible fullscreen overlay at startup: `set_visible(false)`
+        // is a no-op and would leave a mapped client in Hyprland before the user activates Tappy.
+        if !platform::is_wayland() {
+            self.ensure_overlay_window(event_loop);
+        }
         self.write_state();
 
         if !first_resume && self.active {
@@ -3330,6 +3644,35 @@ impl ApplicationHandler for TinyTypeHandApp {
                         self.deactivate(true);
                     }
                 }
+                WindowEvent::KeyboardInput {
+                    event: key_ev,
+                    is_synthetic: false,
+                    ..
+                } if self.active
+                    && key_ev.state == winit::event::ElementState::Pressed
+                    && key_ev.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+                {
+                    // Ensure pressing Esc after clicking a toolbar button or while a tray is open
+                    // always runs the escape cascade (close tray -> cancel typing -> deactivate).
+                    self.input_hook.push_event(InputEvent::EscapePressed);
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::CursorMoved { position, .. }
+                    if self.active && platform::is_wayland() =>
+                {
+                    let scale = self
+                        .toolbar_window
+                        .as_ref()
+                        .map(|tb| tb.window.scale_factor())
+                        .unwrap_or(self.current_screen.scale_factor);
+                    let lp = position.to_logical::<f64>(scale);
+                    let gx = self.toolbar_rect.x + lp.x;
+                    let gy = self.toolbar_rect.y + lp.y;
+                    platform::update_wayland_cursor(gx, gy);
+                    self.last_cursor = (gx, gy);
+                    self.still_since = Instant::now();
+                }
                 WindowEvent::RedrawRequested if self.active && self.toolbar_visible => {
                     self.render_toolbar(event_loop);
                 }
@@ -3352,11 +3695,7 @@ impl ApplicationHandler for TinyTypeHandApp {
                         self.prefs.tutorial_seen = true;
                         self.prefs.save();
                     }
-                    if let Some(ref sw) = self.settings_window {
-                        sw.window.set_visible(false);
-                    }
-                    self.settings_visible = false;
-                    self.settings_repaint_at = None;
+                    self.close_settings_window();
                 }
                 WindowEvent::Resized(size) => {
                     if let (Some(ref gpu), Some(ref mut sw)) = (&self.gpu, &mut self.settings_window)
@@ -3418,7 +3757,7 @@ impl ApplicationHandler for TinyTypeHandApp {
         // Run deferred OS file dialogs safely outside `WindowEvent::RedrawRequested` / `WM_PAINT`.
         if self.pending_export_png {
             self.pending_export_png = false;
-            self.export_png(None);
+            self.export_png(None, event_loop);
         }
         if let Some(name) = self.pending_import_hand_name.take() {
             let mut dialog = rfd::FileDialog::new().add_filter("Images", &["png", "webp"]);
@@ -3487,7 +3826,7 @@ impl ApplicationHandler for TinyTypeHandApp {
                         self.gpu_recovery_needed = false;
                         self.next_gpu_retry_at = None;
                         self.overlay_dirty = true;
-                        if self.active {
+                        if self.active && (!platform::is_wayland() || self.toolbar_visible) {
                             self.ensure_toolbar_window(event_loop);
                         }
                         log::info!("GPU context recovered successfully");
@@ -3516,7 +3855,7 @@ impl ApplicationHandler for TinyTypeHandApp {
         }
 
         let mut pacing = if self.active {
-            self.tick_active()
+            self.tick_active(event_loop)
         } else {
             if self.autosave_dirty_since.is_some() {
                 self.flush_autosave_now();
@@ -3554,7 +3893,7 @@ impl ApplicationHandler for TinyTypeHandApp {
     }
 }
 
-impl Drop for TinyTypeHandApp {
+impl Drop for TappyApp {
     fn drop(&mut self) {
         self.input_hook.set_active(false);
         self.input_hook.set_click_through(false);
@@ -3739,12 +4078,12 @@ mod tests {
 
         // Fast sweep jumping across x=100 from x=20 to x=180; point hit at endpoints misses,
         // but swept segment erasure catches the stroke cleanly.
-        assert!(ink.erase_near_indexed(Point::new(20.0, 100.0), TinyTypeHandApp::ERASER_RADIUS).is_empty());
-        assert!(ink.erase_near_indexed(Point::new(180.0, 100.0), TinyTypeHandApp::ERASER_RADIUS).is_empty());
+        assert!(ink.erase_near_indexed(Point::new(20.0, 100.0), TappyApp::ERASER_RADIUS).is_empty());
+        assert!(ink.erase_near_indexed(Point::new(180.0, 100.0), TappyApp::ERASER_RADIUS).is_empty());
         let swept = ink.erase_along_segment_indexed(
             Point::new(20.0, 100.0),
             Point::new(180.0, 100.0),
-            TinyTypeHandApp::ERASER_RADIUS,
+            TappyApp::ERASER_RADIUS,
         );
         assert_eq!(swept.len(), 1);
         assert!(ink.strokes.is_empty());

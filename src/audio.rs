@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 const AUDIO_QUEUE_CAPACITY: usize = 32;
 const AUDIO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const AUDIO_INACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
-const AUDIO_DEVICE_RETRY_BACKOFF: Duration = Duration::from_secs(3);
+const AUDIO_DEVICE_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(2);
+const AUDIO_DEVICE_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const AUDIO_DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const STALE_SINK_TIMEOUT: Duration = Duration::from_millis(1800);
 const MAX_CONCURRENT_SINKS: usize = 12;
@@ -117,7 +118,7 @@ impl TapSound {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(AUDIO_QUEUE_CAPACITY);
         if let Err(e) = thread::Builder::new()
-            .name("tinytypehand-audio".into())
+            .name("tappy-audio".into())
             .spawn(move || audio_worker(rx))
         {
             log::warn!("Failed to spawn audio worker thread: {e}");
@@ -258,10 +259,22 @@ fn should_reopen_audio_device(opened: Option<&str>, current: Option<&str>) -> bo
     }
 }
 
+fn retry_backoff_for_failures(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = AUDIO_DEVICE_RETRY_BASE_BACKOFF
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(AUDIO_DEVICE_RETRY_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
+
 fn current_default_output_device_name() -> Option<String> {
-    rodio::cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.name().ok())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rodio::cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+    }))
+    .unwrap_or(None)
 }
 
 struct TrackedSink {
@@ -270,27 +283,36 @@ struct TrackedSink {
 }
 
 struct AudioOutputManager {
+    // Declare `active_sinks` before `output` so sinks are always dropped before the `OutputStream`.
+    active_sinks: VecDeque<TrackedSink>,
     output: Option<(OutputStream, OutputStreamHandle)>,
     opened_device_name: Option<String>,
     last_device_check: Instant,
-    active_sinks: VecDeque<TrackedSink>,
     last_used: Instant,
     idle_timeout: Duration,
     next_retry_at: Option<Instant>,
+    consecutive_open_failures: u32,
     device_unavailable_logged: bool,
+}
+
+impl Drop for AudioOutputManager {
+    fn drop(&mut self) {
+        self.close_output();
+    }
 }
 
 impl AudioOutputManager {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            active_sinks: VecDeque::with_capacity(MAX_CONCURRENT_SINKS),
             output: None,
             opened_device_name: None,
             last_device_check: now,
-            active_sinks: VecDeque::with_capacity(MAX_CONCURRENT_SINKS),
             last_used: now,
             idle_timeout: AUDIO_IDLE_TIMEOUT,
             next_retry_at: None,
+            consecutive_open_failures: 0,
             device_unavailable_logged: false,
         }
     }
@@ -299,18 +321,50 @@ impl AudioOutputManager {
         self.output.is_some()
     }
 
-    /// Prunes finished sinks and detects a stalled WASAPI stream (where a `<0.5s` SFX sink stays
-    /// non-empty past `STALE_SINK_TIMEOUT` because the OS audio endpoint was invalidated).
+    fn close_output(&mut self) {
+        for entry in self.active_sinks.drain(..) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entry.sink.stop();
+            }));
+        }
+        if let Some(pair) = self.output.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(pair);
+            }));
+        }
+        self.opened_device_name = None;
+    }
+
+    fn record_open_failure(&mut self, now: Instant, reason: &str) {
+        self.close_output();
+        self.consecutive_open_failures = self.consecutive_open_failures.saturating_add(1);
+        let backoff = retry_backoff_for_failures(self.consecutive_open_failures);
+        self.next_retry_at = Some(now + backoff);
+        if !self.device_unavailable_logged {
+            log::info!("Audio output unavailable ({reason}); continuing silently");
+            self.device_unavailable_logged = true;
+        }
+    }
+
+    /// Prunes finished sinks and detects a stalled WASAPI / PipeWire / ALSA stream (where a
+    /// `<0.5s` SFX sink stays non-empty past `STALE_SINK_TIMEOUT` because the OS audio endpoint
+    /// was invalidated, suspended, or restarted).
     fn prune_finished_sinks(&mut self) -> bool {
         let now = Instant::now();
         let mut stalled = false;
         self.active_sinks.retain(|entry| {
-            if entry.sink.empty() {
+            let empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entry.sink.empty()
+            }))
+            .unwrap_or(true);
+            if empty {
                 return false;
             }
             if now.saturating_duration_since(entry.started_at) >= STALE_SINK_TIMEOUT {
                 stalled = true;
-                entry.sink.stop();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    entry.sink.stop();
+                }));
                 return false;
             }
             true
@@ -321,17 +375,14 @@ impl AudioOutputManager {
     fn release_if_idle(&mut self) {
         let stalled = self.prune_finished_sinks();
         if stalled {
-            self.active_sinks.clear();
-            self.output = None;
-            self.opened_device_name = None;
+            self.close_output();
             return;
         }
         if self.output.is_some()
             && self.active_sinks.is_empty()
             && self.last_used.elapsed() >= self.idle_timeout
         {
-            self.output = None;
-            self.opened_device_name = None;
+            self.close_output();
         }
     }
 
@@ -348,24 +399,25 @@ impl AudioOutputManager {
             }
         }
         let dev_name = current_default_output_device_name();
-        match OutputStream::try_default() {
-            Ok(pair) => {
+        let open_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            OutputStream::try_default,
+        ));
+        match open_res {
+            Ok(Ok(pair)) => {
                 self.output = Some(pair);
                 self.opened_device_name = dev_name;
                 self.last_device_check = now;
                 self.next_retry_at = None;
+                self.consecutive_open_failures = 0;
                 self.device_unavailable_logged = false;
                 true
             }
-            Err(e) => {
-                self.active_sinks.clear();
-                self.output = None;
-                self.opened_device_name = None;
-                self.next_retry_at = Some(now + AUDIO_DEVICE_RETRY_BACKOFF);
-                if !self.device_unavailable_logged {
-                    log::info!("Audio output unavailable ({e}); continuing silently");
-                    self.device_unavailable_logged = true;
-                }
+            Ok(Err(e)) => {
+                self.record_open_failure(now, &e.to_string());
+                false
+            }
+            Err(_) => {
+                self.record_open_failure(now, "audio backend panicked while opening default device");
                 false
             }
         }
@@ -374,10 +426,10 @@ impl AudioOutputManager {
     fn check_device_health(&mut self) {
         let stalled = self.prune_finished_sinks();
         if stalled {
-            log::info!("Audio output stream stalled (device invalidated); reopening default device");
-            self.active_sinks.clear();
-            self.output = None;
-            self.opened_device_name = None;
+            log::info!(
+                "Audio output stream stalled (device invalidated or PipeWire restarted); reopening default device"
+            );
+            self.close_output();
             self.next_retry_at = None;
             return;
         }
@@ -388,9 +440,7 @@ impl AudioOutputManager {
             let current = current_default_output_device_name();
             if should_reopen_audio_device(self.opened_device_name.as_deref(), current.as_deref()) {
                 log::info!("Default audio output device changed or disconnected; resetting stream");
-                self.active_sinks.clear();
-                self.output = None;
-                self.opened_device_name = None;
+                self.close_output();
                 self.next_retry_at = None;
             }
         }
@@ -410,8 +460,18 @@ impl AudioOutputManager {
         enforce_polyphony_cap(
             &mut self.active_sinks,
             MAX_CONCURRENT_SINKS,
-            |s| s.sink.empty() || now.saturating_duration_since(s.started_at) >= STALE_SINK_TIMEOUT,
-            |oldest| oldest.sink.stop(),
+            |s| {
+                let empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    s.sink.empty()
+                }))
+                .unwrap_or(true);
+                empty || now.saturating_duration_since(s.started_at) >= STALE_SINK_TIMEOUT
+            },
+            |oldest| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    oldest.sink.stop();
+                }));
+            },
         );
         self.active_sinks.push_back(TrackedSink {
             sink,
@@ -429,26 +489,30 @@ impl AudioOutputManager {
         if self.output.is_none() && !self.try_open() {
             return;
         }
-        let sink = self
-            .output
-            .as_ref()
-            .and_then(|(_, handle)| try_play(handle));
+        let sink = self.output.as_ref().and_then(|(_, handle)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_play(handle)))
+                .unwrap_or(None)
+        });
         if let Some(sink) = sink {
+            self.consecutive_open_failures = 0;
             self.track_sink(sink);
             return;
         }
-        // Rebuild output stream once if the active audio device changed or disconnected.
-        self.active_sinks.clear();
-        self.output = None;
-        self.opened_device_name = None;
+        // Rebuild output stream once if the active audio device changed or PipeWire restarted.
+        self.close_output();
         self.next_retry_at = None;
         if self.try_open() {
-            let retry_sink = self
-                .output
-                .as_ref()
-                .and_then(|(_, handle)| try_play(handle));
+            let retry_sink = self.output.as_ref().and_then(|(_, handle)| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_play(handle)))
+                    .unwrap_or(None)
+            });
             if let Some(sink) = retry_sink {
+                self.consecutive_open_failures = 0;
                 self.track_sink(sink);
+            } else {
+                // Prevent per-keystroke reopen thrashing if PipeWire/ALSA accepts open but
+                // rejects sink creation (e.g. suspended or mid-restart daemon).
+                self.record_open_failure(Instant::now(), "failed to create sink after stream reopen");
             }
         }
     }
@@ -904,5 +968,14 @@ mod tests {
         assert!(should_reopen_audio_device(Some("USB Headset"), None));
         assert!(should_reopen_audio_device(None, Some("Speakers")));
         assert!(!should_reopen_audio_device(None, None));
+    }
+
+    #[test]
+    fn retry_backoff_grows_exponentially_and_caps_for_pipewire_outages() {
+        assert_eq!(retry_backoff_for_failures(1), Duration::from_secs(2));
+        assert_eq!(retry_backoff_for_failures(2), Duration::from_secs(4));
+        assert_eq!(retry_backoff_for_failures(3), Duration::from_secs(8));
+        assert_eq!(retry_backoff_for_failures(4), Duration::from_secs(15));
+        assert_eq!(retry_backoff_for_failures(100), Duration::from_secs(15));
     }
 }

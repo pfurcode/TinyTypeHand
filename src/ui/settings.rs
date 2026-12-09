@@ -441,7 +441,7 @@ impl SettingsUi {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
-                            RichText::new("TinyTypeHand")
+                            RichText::new("Tappy")
                                 .size(14.5)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
@@ -3050,7 +3050,7 @@ impl SettingsUi {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("TinyTypeHand")
+                            RichText::new("Tappy")
                                 .size(19.0)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
@@ -3078,7 +3078,7 @@ impl SettingsUi {
 
         ui.add_space(16.0);
         theme::card_label(ui, "CLI & Automation");
-        let cli_cmd = "tinytypehand toggle | on | off | clear | click-through [on|off|toggle] | hold [on|off] | spotlight [on|off] | spotlight-shape [circle|slit|rect|next] | spotlight-pin [on|off] | add-stop [caption] | next-stop | prev-stop | clear-stops | export-png [path] | eraser [on|off] | undo | redo | save-board [name] | load-board <name> | delete-board <name> | style <id> | sound <on|off|toggle> | type <text> | settings";
+        let cli_cmd = "tappy toggle | on | off | clear | click-through [on|off|toggle] | hold [on|off] | spotlight [on|off] | spotlight-shape [circle|slit|rect|next] | spotlight-pin [on|off] | add-stop [caption] | next-stop | prev-stop | clear-stops | export-png [path] | eraser [on|off] | undo | redo | save-board [name] | load-board <name> | delete-board <name> | style <id> | sound <on|off|toggle> | type <text> | settings";
         let cli_groups = [
             (
                 "Overlay",
@@ -3104,7 +3104,7 @@ impl SettingsUi {
                 ui.vertical(|ui| {
                     ui.set_max_width((cli_avail - 108.0).max(160.0));
                     ui.label(
-                        RichText::new("Control TinyTypeHand from scripts, URLs (tinytypehand://), or Stream Deck")
+                        RichText::new("Control Tappy from scripts, URLs (tappy://), or Stream Deck")
                             .size(12.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -3136,7 +3136,7 @@ impl SettingsUi {
                         if idx > 0 {
                             theme::card_divider(ui);
                         }
-                        let full_group_cmd = format!("tinytypehand {cmds}");
+                        let full_group_cmd = format!("tappy {cmds}");
                         let group_copied = self.copied_cli_target.is_some_and(|(tgt, t)| {
                             tgt == Some(idx) && t.elapsed() < Duration::from_secs(2)
                         });

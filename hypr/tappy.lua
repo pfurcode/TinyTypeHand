@@ -1,13 +1,13 @@
--- TinyTypeHand — Native Omarchy / Hyprland (Wayland) Configuration (Lua config Hyprland)
+-- Tappy — Native Omarchy / Hyprland (Wayland) Configuration (Lua config Hyprland)
 --
 -- For Hyprland builds configured with Lua (hyprland.lua). Older hyprlang setups
--- use hypr/tinytypehand.conf instead.
+-- use hypr/tappy.conf instead.
 --
--- TinyTypeHand also injects these window rules automatically via Hyprland IPC on
+-- Tappy also injects these window rules automatically via Hyprland IPC on
 -- startup (`eval hl.window_rule(...)`), so loading this file is mainly for
 -- persistent keybinds and autostart:
---   cp hypr/tinytypehand.lua ~/.config/hypr/tinytypehand.lua
---   echo 'require("hypr.tinytypehand")' >> ~/.config/hypr/hyprland.lua
+--   cp hypr/tappy.lua ~/.config/hypr/tappy.lua
+--   echo 'dofile((os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/hypr/tappy.lua")' >> ~/.config/hypr/hyprland.lua
 --   hyprctl reload
 --
 -- NOTE: Do NOT add `opaque` to the overlay or toolbar rules — `opaque` forces
@@ -15,8 +15,8 @@
 
 -- 1. Fullscreen transparent pointer & annotation overlay
 hl.window_rule({
-  name = "tinytypehand-overlay",
-  match = { class = "^(tinytypehand-overlay)$" },
+  name = "tappy-overlay",
+  match = { class = "^(tappy-overlay)$" },
   float = true,
   pin = true,
   decorate = false,
@@ -34,8 +34,8 @@ hl.window_rule({
 
 -- 2. Floating bottom toolbar
 hl.window_rule({
-  name = "tinytypehand-toolbar",
-  match = { class = "^(tinytypehand-toolbar)$" },
+  name = "tappy-toolbar",
+  match = { class = "^(tappy-toolbar)$" },
   float = true,
   pin = true,
   decorate = false,
@@ -51,19 +51,19 @@ hl.window_rule({
 
 -- 3. Settings window
 hl.window_rule({
-  name = "tinytypehand-settings",
-  match = { class = "^(tinytypehand-settings)$" },
+  name = "tappy-settings",
+  match = { class = "^(tappy-settings)$" },
   float = true,
   center = true,
   size = "820 580",
 })
 
 -- Keybinds (descriptions show up in Omarchy's Super+K keybind help)
-hl.bind("SUPER + ALT + H", hl.dsp.exec_cmd("tinytypehand toggle"), { description = "Toggle TinyTypeHand pointer" })
-hl.bind("SUPER + ALT + X", hl.dsp.exec_cmd("tinytypehand clear"), { description = "Clear TinyTypeHand drawings" })
-hl.bind("SUPER + ALT + C", hl.dsp.exec_cmd("tinytypehand click-through"), { description = "Toggle TinyTypeHand click-through" })
+hl.bind("SUPER + ALT + H", hl.dsp.exec_cmd("tappy toggle"), { description = "Toggle Tappy pointer" })
+hl.bind("SUPER + ALT + X", hl.dsp.exec_cmd("tappy clear"), { description = "Clear Tappy drawings" })
+hl.bind("SUPER + ALT + C", hl.dsp.exec_cmd("tappy click-through"), { description = "Toggle Tappy click-through" })
 
 -- Autostart background daemon (tray + IPC)
 hl.on("hyprland.start", function()
-  hl.exec_cmd("tinytypehand")
+  hl.exec_cmd("tappy")
 end)

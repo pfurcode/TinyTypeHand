@@ -3679,6 +3679,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "tappy"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "core-foundation 0.10.1",
+ "directories",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "env_logger",
+ "global-hotkey",
+ "gtk",
+ "image",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "pollster",
+ "raw-window-handle",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "wgpu",
+ "windows-sys 0.59.0",
+ "winit",
+ "x11rb",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3793,38 +3825,6 @@ checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "zerovec",
-]
-
-[[package]]
-name = "tinytypehand"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "core-foundation 0.10.1",
- "directories",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "env_logger",
- "global-hotkey",
- "gtk",
- "image",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "pollster",
- "raw-window-handle",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "tray-icon",
- "wgpu",
- "windows-sys 0.59.0",
- "winit",
- "x11rb",
 ]
 
 [[package]]

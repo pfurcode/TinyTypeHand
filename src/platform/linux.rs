@@ -121,10 +121,18 @@ pub fn active_screen_for_cursor(cx: f64, cy: f64) -> ScreenInfo {
 }
 
 pub fn active_work_area(screen: ScreenInfo) -> Rect {
+    if is_wayland() && hyprland::is_hyprland() {
+        if let Some(work) = hyprland::work_area_for_screen(screen) {
+            return work;
+        }
+    }
     screen.frame
 }
 
-pub fn is_in_system_bar(_x: f64, _y: f64) -> bool {
+pub fn is_in_system_bar(x: f64, y: f64) -> bool {
+    if is_wayland() && hyprland::is_hyprland() {
+        return hyprland::is_in_reserved_area(x, y);
+    }
     false
 }
 
@@ -216,39 +224,45 @@ pub fn release_hidden_window_input(window: &winit::window::Window) {
 pub fn position_overlay_window(_window: &winit::window::Window, frame: Rect) {
     if is_wayland() && hyprland::is_hyprland() {
         hyprland::place_window(
-            "tinytypehand-overlay",
+            "tappy-overlay",
             frame.x,
             frame.y,
             Some(frame.width),
             Some(frame.height),
         );
-        hyprland::raise_window("tinytypehand-overlay");
+        hyprland::raise_window("tappy-overlay");
     }
 }
 
 pub fn position_toolbar_window(_window: &winit::window::Window, rect: Rect) {
     if is_wayland() && hyprland::is_hyprland() {
         hyprland::place_window(
-            "tinytypehand-toolbar",
+            "tappy-toolbar",
             rect.x,
             rect.y,
             Some(rect.width),
             Some(rect.height),
         );
-        hyprland::raise_window("tinytypehand-toolbar");
+        hyprland::raise_window("tappy-toolbar");
     }
 }
 
 /// On Hyprland a move sent before the compositor maps the toolbar is dropped and the
 /// window lands at the default float position (screen center). Reports whether the
-/// toolbar actually sits at `rect`; always true where placement is not IPC-driven.
+/// toolbar is floating and sits at `rect`; also triggers runtime rule re-injection if
+/// Hyprland tiled the toolbar after a `hyprctl reload`.
 pub fn toolbar_window_placed(rect: Rect) -> bool {
     if !(is_wayland() && hyprland::is_hyprland()) {
         return true;
     }
-    hyprland::window_origin("tinytypehand-toolbar").is_some_and(|(x, y)| {
-        (x - rect.x.round() as i32).abs() <= 1 && (y - rect.y.round() as i32).abs() <= 1
-    })
+    let Some(state) = hyprland::window_state("tappy-toolbar") else {
+        return false;
+    };
+    if state.floating == Some(false) {
+        hyprland::reinstall_runtime_window_rules_after_reload();
+        return false;
+    }
+    state.matches_origin(rect)
 }
 
 pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {
@@ -376,7 +390,7 @@ impl InputHook {
         let rects = self.pass_through_rects.clone();
         let tx = self._tx.clone();
         match thread::Builder::new()
-            .name("tinytypehand-x11-poll".into())
+            .name("tappy-x11-poll".into())
             .spawn(move || {
                 let mut was_down = false;
                 let mut was_right_down = false;

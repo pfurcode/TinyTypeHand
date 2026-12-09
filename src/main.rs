@@ -3,41 +3,41 @@
     windows_subsystem = "windows"
 )]
 
-use tinytypehand::app::TinyTypeHandApp;
-use tinytypehand::automation::{Automation, Command};
+use tappy::app::TappyApp;
+use tappy::automation::{Automation, Command};
 use winit::event_loop::EventLoop;
 
 const HELP_TEXT: &str = "\
-TinyTypeHand {VERSION}
+Tappy {VERSION}
 A tiny hand on a stick that points, taps, draws, and types on your screen.
 
 USAGE:
-  tinytypehand                                    Start TinyTypeHand in the system tray
-  tinytypehand on | off | toggle                  Turn the pointer on, off, or toggle it
-  tinytypehand clear                              Clear on-screen drawings and typed strips
-  tinytypehand style <id>                         Switch to a hand (or 'laser') and turn on
-  tinytypehand sound [on|off|toggle]              Control tap/typewriter sound
-  tinytypehand hold [on|off|toggle]               Toggle Hold mode (annotations stay on screen)
-  tinytypehand spotlight [on|off|toggle]          Toggle cursor spotlight dimming
-  tinytypehand spotlight-shape [circle|slit|rect|next] Switch Spotlight Stage shape
-  tinytypehand spotlight-pin [on|off|toggle]      Pin or unpin Spotlight in place
-  tinytypehand add-stop [caption]                 Drop a numbered Focus Stop at cursor
-  tinytypehand next-stop | prev-stop              Glide Spotlight between Focus Stops
-  tinytypehand clear-stops                        Clear all Focus Stops
-  tinytypehand export-png [path]                  Export annotations as transparent PNG
-  tinytypehand eraser [on|off|toggle]             Toggle stroke/label eraser tool
-  tinytypehand click-through [on|off|toggle]      Toggle click-through mode
-  tinytypehand undo | redo                        Undo or redo the last annotation change
-  tinytypehand save-board [name]                  Save current annotations as a named board
-  tinytypehand load-board <name>                  Load a previously saved board
-  tinytypehand delete-board <name>                Delete a saved board
-  tinytypehand type <text>                        Type text live on screen with typewriter animation
-  tinytypehand settings                           Open the Settings window
-  tinytypehand tinytypehand://...                 Run a URL automation command
+  tappy                                    Start Tappy in the system tray
+  tappy on | off | toggle                  Turn the pointer on, off, or toggle it
+  tappy clear                              Clear on-screen drawings and typed strips
+  tappy style <id>                         Switch to a hand (or 'laser') and turn on
+  tappy sound [on|off|toggle]              Control tap/typewriter sound
+  tappy hold [on|off|toggle]               Toggle Hold mode (annotations stay on screen)
+  tappy spotlight [on|off|toggle]          Toggle cursor spotlight dimming
+  tappy spotlight-shape [circle|slit|rect|next] Switch Spotlight Stage shape
+  tappy spotlight-pin [on|off|toggle]      Pin or unpin Spotlight in place
+  tappy add-stop [caption]                 Drop a numbered Focus Stop at cursor
+  tappy next-stop | prev-stop              Glide Spotlight between Focus Stops
+  tappy clear-stops                        Clear all Focus Stops
+  tappy export-png [path]                  Export annotations as transparent PNG
+  tappy eraser [on|off|toggle]             Toggle stroke/label eraser tool
+  tappy click-through [on|off|toggle]      Toggle click-through mode
+  tappy undo | redo                        Undo or redo the last annotation change
+  tappy save-board [name]                  Save current annotations as a named board
+  tappy load-board <name>                  Load a previously saved board
+  tappy delete-board <name>                Delete a saved board
+  tappy type <text>                        Type text live on screen with typewriter animation
+  tappy settings                           Open the Settings window
+  tappy tappy://...                        Run a URL automation command
 
 OPTIONS:
-  -h, --help                                      Print this help message
-  -V, --version                                   Print version information";
+  -h, --help                               Print this help message
+  -V, --version                            Print version information";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
@@ -86,13 +86,13 @@ fn format_cli_error(args: &[String]) -> String {
                 args.get(1).map(|s| s.as_str()).unwrap_or("")
             )
         }
-        _ if first.starts_with("tinytypehand://") || first.starts_with("tinyhand://") => {
+        _ if lower.starts_with("tappy://") || lower.starts_with("tinyhand://") => {
             format!("invalid automation URL '{first}'")
         }
         _ if first.starts_with('-') => format!("unknown option '{first}'"),
         _ => format!("unknown command '{}'", args.join(" ")),
     };
-    format!("Error: {detail}\nRun 'tinytypehand --help' for usage.")
+    format!("Error: {detail}\nRun 'tappy --help' for usage.")
 }
 
 fn parse_cli(raw_args: &[String]) -> CliAction {
@@ -127,7 +127,7 @@ fn attach_parent_console_if_needed() {
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
     unsafe {
-        // Only attach when stdout isn't already redirected (preserves `tinytypehand -V > out.txt`).
+        // Only attach when stdout isn't already redirected (preserves `tappy -V > out.txt`).
         let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
         if h_out.is_null() || h_out == INVALID_HANDLE_VALUE {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -140,7 +140,7 @@ struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(target_os = "windows")]
 impl SingleInstanceGuard {
-    /// Acquires a per-session named kernel mutex so double-clicking `tinytypehand.exe` never
+    /// Acquires a per-session named kernel mutex so double-clicking `tappy.exe` never
     /// launches duplicate tray icons/hooks and stale PID reuse can never break CLI IPC.
     /// Returns `Some(guard)` if this process owns the instance, or `None` if already running.
     fn try_acquire() -> Option<Self> {
@@ -148,7 +148,7 @@ impl SingleInstanceGuard {
             CloseHandle, GetLastError, ERROR_ALREADY_EXISTS,
         };
         use windows_sys::Win32::System::Threading::CreateMutexW;
-        let name: Vec<u16> = "Local\\TinyTypeHand.SingleInstance.v1\0"
+        let name: Vec<u16> = "Local\\Tappy.SingleInstance.v1\0"
             .encode_utf16()
             .collect();
         unsafe {
@@ -176,6 +176,76 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[cfg(unix)]
+struct SingleInstanceGuard(Option<std::fs::File>);
+
+#[cfg(unix)]
+impl SingleInstanceGuard {
+    /// Acquires a non-blocking exclusive kernel advisory `flock` on `<app_data_dir>/instance.lock`
+    /// so rapid Hyprland keybind launches or duplicate autostart invocations never race to spawn
+    /// two daemon instances. The kernel releases the lock automatically on exit or crash (`SIGKILL`).
+    ///
+    /// Returns `Some(guard)` if this process owns the instance (or if locking is unavailable on
+    /// the backing filesystem, in which case `guard.is_locked()` is `false`), or `None` when
+    /// another live instance already holds the lock.
+    fn try_acquire() -> Option<Self> {
+        Self::try_acquire_in_dir(&tappy::preferences::Preferences::app_data_dir())
+    }
+
+    fn try_acquire_in_dir(dir: &std::path::Path) -> Option<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("Failed to create app data dir {:?} for instance lock: {e}", dir);
+            return Some(Self(None));
+        }
+        let lock_path = dir.join("instance.lock");
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("Failed to open instance lock {:?}: {e}", lock_path);
+                return Some(Self(None));
+            }
+        };
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+
+        // POSIX/BSD/Linux `LOCK_EX | LOCK_NB` (`0x02 | 0x04`).
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+
+        loop {
+            let res = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if res == 0 {
+                return Some(Self(Some(file)));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return None,
+                _ => {
+                    log::warn!("flock unavailable on {:?} ({err}); continuing without lock", lock_path);
+                    return Some(Self(None));
+                }
+            }
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = parse_cli(&args);
@@ -197,7 +267,7 @@ fn main() {
             return;
         }
         CliAction::Version => {
-            println!("TinyTypeHand {}", env!("CARGO_PKG_VERSION"));
+            println!("Tappy {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         CliAction::Invalid(msg) => {
@@ -211,7 +281,7 @@ fn main() {
     let _single_instance = match SingleInstanceGuard::try_acquire() {
         Some(guard) => guard,
         None => {
-            // Another TinyTypeHand instance is already running in this Windows session:
+            // Another Tappy instance is already running in this Windows session:
             // forward the CLI command (or toggle on plain re-launch) and exit cleanly.
             let forward = startup_cmd.unwrap_or(Command::Toggle);
             if !Automation::send_command_to_running(&forward) {
@@ -221,7 +291,30 @@ fn main() {
         }
     };
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    let _single_instance = match SingleInstanceGuard::try_acquire() {
+        Some(guard) => {
+            if !guard.is_locked() {
+                if let Some(ref cmd) = startup_cmd {
+                    if Automation::send_command_to_running(cmd) {
+                        return;
+                    }
+                }
+            }
+            guard
+        }
+        None => {
+            // Another Tappy instance is already running (or still starting up before writing
+            // `state.json`): forward the CLI command (or toggle on plain re-launch) and exit.
+            let forward = startup_cmd.unwrap_or(Command::Toggle);
+            if !Automation::send_command_to_running(&forward) {
+                let _ = Automation::enqueue_command(&forward);
+            }
+            return;
+        }
+    };
+
+    #[cfg(not(any(target_os = "windows", unix)))]
     if let Some(ref cmd) = startup_cmd {
         if Automation::send_command_to_running(cmd) {
             return;
@@ -235,8 +328,15 @@ fn main() {
         builder.with_activation_policy(ActivationPolicy::Accessory);
     }
 
-    let event_loop = builder.build().expect("create winit event loop");
-    let mut app = TinyTypeHandApp::new(startup_cmd);
+    let event_loop = match builder.build() {
+        Ok(el) => el,
+        Err(e) => {
+            log::error!("Failed to initialize windowing event loop: {e}");
+            eprintln!("Error: Failed to initialize display event loop: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut app = TappyApp::new(startup_cmd);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("Event loop error: {e}");
     }
@@ -323,7 +423,7 @@ mod tests {
             s(&["hold", "maybe"]),
             s(&["click-through", "maybe"]),
             s(&["sound", "loud"]),
-            s(&["tinytypehand://bogus"]),
+            s(&["tappy://bogus"]),
         ] {
             assert!(
                 matches!(parse_cli(&bad), CliAction::Invalid(_)),
@@ -356,5 +456,36 @@ mod tests {
         ] {
             assert!(help.contains(token), "help text missing '{token}'");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_single_instance_flock_enforces_mutual_exclusion_and_releases_on_drop() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tappy_lock_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+
+        let first = SingleInstanceGuard::try_acquire_in_dir(&dir)
+            .expect("first instance should acquire flock");
+        assert!(first.is_locked());
+
+        // Second open file description in the same directory must see EWOULDBLOCK (`None`).
+        assert!(SingleInstanceGuard::try_acquire_in_dir(&dir).is_none());
+
+        drop(first);
+
+        // Once the first guard drops, a subsequent instance acquires cleanly.
+        let second = SingleInstanceGuard::try_acquire_in_dir(&dir)
+            .expect("lock should be released after first guard drops");
+        assert!(second.is_locked());
+        drop(second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -774,7 +774,7 @@ impl InputHook {
         let user_info_addr = user_info as usize;
         let shared_thread = self.shared.clone();
         match thread::Builder::new()
-            .name("tinytypehand-event-tap".into())
+            .name("tappy-event-tap".into())
             .spawn(move || unsafe {
                 let port = port_addr as CFMachPortRef;
                 let src = src_addr as CFRunLoopSourceRef;

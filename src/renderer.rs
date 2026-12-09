@@ -697,9 +697,13 @@ pub(crate) fn load_typewriter_font() -> FontVec {
         #[cfg(target_os = "linux")]
         "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
         #[cfg(target_os = "linux")]
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf",
+        #[cfg(target_os = "linux")]
         "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Bold.ttf",
         #[cfg(target_os = "linux")]
         "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
         #[cfg(target_os = "linux")]
         "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
         #[cfg(target_os = "linux")]
@@ -747,69 +751,142 @@ impl GpuContext {
         self.device_lost.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` when `surface` reports at least one format compatible with the active GPU
+    /// adapter. Checking this before `surface.configure` avoids panics when a Wayland/Vulkan
+    /// window is unmapped, disconnected, or created on an incompatible output.
+    pub fn is_surface_compatible(&self, surface: &wgpu::Surface<'_>) -> bool {
+        !surface.get_capabilities(&self.adapter).formats.is_empty()
+    }
+
     pub fn new_for_window(window: Arc<Window>) -> Result<(Self, wgpu::Surface<'static>), String> {
+        let env_backends = wgpu::Backends::from_env();
+        let primary_backends = env_backends.unwrap_or_else(wgpu::Backends::all);
+        match Self::try_init_on_backends(window.clone(), primary_backends) {
+            Ok(pair) => Ok(pair),
+            Err(primary_err) => {
+                // On Linux, if no explicit WGPU_BACKEND was requested and Vulkan initialization
+                // fails (e.g. broken ICD or missing vulkan-swrast), retry once on OpenGL/EGL.
+                #[cfg(target_os = "linux")]
+                if env_backends.is_none() && primary_backends != wgpu::Backends::GL {
+                    log::warn!(
+                        "Primary GPU backend init failed ({primary_err}); retrying with OpenGL/EGL backend"
+                    );
+                    if let Ok(pair) = Self::try_init_on_backends(window, wgpu::Backends::GL) {
+                        return Ok(pair);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    fn try_init_on_backends(
+        window: Arc<Window>,
+        backends: wgpu::Backends,
+    ) -> Result<(Self, wgpu::Surface<'static>), String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends,
+            flags: wgpu::InstanceFlags::from_env_or_default(),
             ..Default::default()
         });
         let surface = instance
             .create_surface(window)
             .map_err(|e| format!("create_surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            log::warn!("Hardware GPU adapter unavailable; retrying with software fallback adapter");
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or_else(|| "No suitable GPU adapter found".to_string())?;
 
-        let info = adapter.get_info();
-        log::info!(
-            "Selected GPU adapter: {} ({:?}, {:?})",
-            info.name,
-            info.backend,
-            info.device_type
-        );
+        let candidates = [
+            (wgpu::PowerPreference::LowPower, false),
+            (wgpu::PowerPreference::HighPerformance, false),
+            (wgpu::PowerPreference::None, false),
+            (wgpu::PowerPreference::LowPower, true),
+        ];
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("tinytypehand-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .map_err(|e| format!("request_device: {e}"))?;
+        let mut seen: Vec<(String, wgpu::Backend, u32, u32)> = Vec::new();
+        let mut last_err = "No suitable GPU adapter found".to_string();
 
-        let device_lost = Arc::new(AtomicBool::new(false));
-        let lost_flag = device_lost.clone();
-        device.set_device_lost_callback(move |reason, msg| {
-            log::error!("GPU device lost ({reason:?}): {msg}");
-            lost_flag.store(true, Ordering::SeqCst);
-        });
-        device.on_uncaptured_error(Box::new(|err| {
-            log::error!("Uncaptured GPU error: {err}");
-        }));
+        for (power_preference, force_fallback_adapter) in candidates {
+            if force_fallback_adapter && !seen.is_empty() {
+                log::warn!(
+                    "Hardware GPU adapter unavailable or incompatible; retrying with software fallback adapter"
+                );
+            }
+            let Some(adapter) = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter,
+                },
+            )) else {
+                continue;
+            };
 
-        Ok((
-            Self {
-                instance,
-                adapter,
-                device,
-                queue,
-                device_lost,
-            },
-            surface,
-        ))
+            let info = adapter.get_info();
+            let key = (info.name.clone(), info.backend, info.vendor, info.device);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+
+            if surface.get_capabilities(&adapter).formats.is_empty() {
+                last_err = format!(
+                    "Adapter '{}' ({:?}) reported no compatible surface formats",
+                    info.name, info.backend
+                );
+                log::warn!("{last_err}");
+                continue;
+            }
+
+            let device_res = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("tappy-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                        .using_resolution(adapter.limits()),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            ));
+
+            match device_res {
+                Ok((device, queue)) => {
+                    log::info!(
+                        "Selected GPU adapter: {} ({:?}, {:?})",
+                        info.name,
+                        info.backend,
+                        info.device_type
+                    );
+
+                    let device_lost = Arc::new(AtomicBool::new(false));
+                    let lost_flag = device_lost.clone();
+                    device.set_device_lost_callback(move |reason, msg| {
+                        log::error!("GPU device lost ({reason:?}): {msg}");
+                        lost_flag.store(true, Ordering::SeqCst);
+                    });
+                    device.on_uncaptured_error(Box::new(|err| {
+                        log::error!("Uncaptured GPU error: {err}");
+                    }));
+
+                    return Ok((
+                        Self {
+                            instance,
+                            adapter,
+                            device,
+                            queue,
+                            device_lost,
+                        },
+                        surface,
+                    ));
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "request_device failed on '{}' ({:?}): {e}",
+                        info.name, info.backend
+                    );
+                    log::warn!("{last_err}");
+                }
+            }
+        }
+
+        Err(last_err)
     }
 
     pub fn surface_config(
@@ -834,9 +911,10 @@ impl GpuContext {
             .or_else(|| caps.formats.first().copied())
             .unwrap_or(fallback_format);
         let alpha_mode = choose_surface_alpha_mode(&caps.alpha_modes, transparent);
+        let present_mode = choose_surface_present_mode(&caps.present_modes, transparent);
         if transparent {
             log::info!(
-                "Configured transparent surface: format={format:?}, alpha_mode={alpha_mode:?} (supported={:?})",
+                "Configured transparent surface: format={format:?}, present_mode={present_mode:?}, alpha_mode={alpha_mode:?} (supported={:?})",
                 caps.alpha_modes
             );
         }
@@ -846,19 +924,98 @@ impl GpuContext {
             format,
             width: width.clamp(1, max_dim),
             height: height.clamp(1, max_dim),
-            present_mode: if transparent && caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else if cfg!(target_os = "windows")
-                && caps.present_modes.contains(&wgpu::PresentMode::FifoRelaxed)
-            {
-                wgpu::PresentMode::FifoRelaxed
-            } else {
-                wgpu::PresentMode::Fifo
-            },
+            present_mode,
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 1,
         }
+    }
+}
+
+fn choose_surface_present_mode(
+    supported: &[wgpu::PresentMode],
+    transparent: bool,
+) -> wgpu::PresentMode {
+    if transparent && supported.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if cfg!(target_os = "windows") && supported.contains(&wgpu::PresentMode::FifoRelaxed) {
+        wgpu::PresentMode::FifoRelaxed
+    } else if supported.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        supported
+            .first()
+            .copied()
+            .unwrap_or(wgpu::PresentMode::Fifo)
+    }
+}
+
+/// Safely configures `surface` after validating that `config.format` is still supported by the
+/// adapter and keeping `present_mode` / `alpha_mode` within current surface capabilities.
+/// Returns `false` (skipping `surface.configure`) if the surface is temporarily incompatible.
+fn safe_configure_surface(
+    gpu: &GpuContext,
+    surface: &wgpu::Surface<'_>,
+    config: &mut wgpu::SurfaceConfiguration,
+    transparent: bool,
+) -> bool {
+    if gpu.is_device_lost() || config.width == 0 || config.height == 0 {
+        return false;
+    }
+    let caps = surface.get_capabilities(&gpu.adapter);
+    if caps.formats.is_empty() || !caps.formats.contains(&config.format) {
+        log::warn!(
+            "Skipping surface configure: format {:?} unavailable (supported={:?})",
+            config.format,
+            caps.formats
+        );
+        return false;
+    }
+    if !caps.present_modes.is_empty() && !caps.present_modes.contains(&config.present_mode) {
+        config.present_mode = choose_surface_present_mode(&caps.present_modes, transparent);
+    }
+    if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&config.alpha_mode) {
+        config.alpha_mode = choose_surface_alpha_mode(&caps.alpha_modes, transparent);
+    }
+    surface.configure(&gpu.device, config);
+    true
+}
+
+/// Decides whether to reconfigure the swapchain after `frame.present()`.
+///
+/// Always reconfigures on dimension mismatch, but at most once per `(width, height)` for
+/// `VK_SUBOPTIMAL_KHR` without a size mismatch — avoiding 120 Hz swapchain thrashing on
+/// Wayland/Hyprland fractional scaling or rotated outputs where drivers report `suboptimal`
+/// on every frame.
+fn should_reconfigure_after_present(
+    suboptimal: bool,
+    size_mismatch: bool,
+    configured_size: (u32, u32),
+    suboptimal_reconfigured_size: &mut Option<(u32, u32)>,
+) -> bool {
+    if size_mismatch {
+        *suboptimal_reconfigured_size = None;
+        return true;
+    }
+    if suboptimal {
+        if *suboptimal_reconfigured_size != Some(configured_size) {
+            *suboptimal_reconfigured_size = Some(configured_size);
+            return true;
+        }
+        return false;
+    }
+    *suboptimal_reconfigured_size = None;
+    false
+}
+
+/// Computes bounded retry delay after consecutive egui surface acquisition errors so hidden or
+/// unmapped Wayland surfaces never spin the event loop at 100% CPU.
+fn surface_error_retry_delay(consecutive_errors: u32, immediate_first: bool) -> std::time::Duration {
+    match consecutive_errors {
+        0 | 1 if immediate_first => std::time::Duration::ZERO,
+        0..=2 => std::time::Duration::from_millis(16),
+        3..=5 => std::time::Duration::from_millis(50),
+        _ => std::time::Duration::from_millis(100),
     }
 }
 
@@ -1365,6 +1522,7 @@ pub struct OverlayRenderer {
     scratch: TessScratch,
     ink_cache: InkTessCache,
     presentation_visuals: PresentationVisuals,
+    suboptimal_reconfigured_size: Option<(u32, u32)>,
 }
 
 impl OverlayRenderer {
@@ -1380,8 +1538,8 @@ impl OverlayRenderer {
         // fringes around antialiased edges. Using non-sRGB `Bgra8Unorm` selects the shaders'
         // exact sRGB-premultiplied path (`surface_params.x == 0.0`).
         let prefer_srgb = !cfg!(target_os = "windows");
-        let config = gpu.surface_config(&surface, width, height, true, prefer_srgb);
-        surface.configure(&gpu.device, &config);
+        let mut config = gpu.surface_config(&surface, width, height, true, prefer_srgb);
+        safe_configure_surface(gpu, &surface, &mut config, true);
         let msaa_samples = choose_overlay_msaa_samples(gpu, config.format);
         let msaa_size = (config.width, config.height);
         let msaa_view = create_msaa_view(
@@ -1643,6 +1801,16 @@ impl OverlayRenderer {
                 cache: None,
             });
 
+        let anisotropy_clamp = if gpu
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+        {
+            16
+        } else {
+            1
+        };
         let hand_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hand-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1650,7 +1818,7 @@ impl OverlayRenderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            anisotropy_clamp: 16,
+            anisotropy_clamp,
             ..Default::default()
         });
 
@@ -1694,6 +1862,7 @@ impl OverlayRenderer {
             scratch: TessScratch::default(),
             ink_cache: InkTessCache::default(),
             presentation_visuals: PresentationVisuals::default(),
+            suboptimal_reconfigured_size: None,
         }
     }
 
@@ -1724,15 +1893,12 @@ impl OverlayRenderer {
         if self.config.width == w && self.config.height == h {
             return;
         }
-        self.config.width = w;
-        self.config.height = h;
-        self.surface.configure(&gpu.device, &self.config);
-        self.msaa_size = (w, h);
-        self.msaa_view = create_msaa_view(&gpu.device, self.config.format, w, h, self.msaa_samples);
+        self.suboptimal_reconfigured_size = None;
+        self.reconfigure_surface(gpu, w, h);
     }
 
     fn reconfigure_surface(&mut self, gpu: &GpuContext, phys_w: u32, phys_h: u32) {
-        if gpu.is_device_lost() {
+        if phys_w == 0 || phys_h == 0 || gpu.is_device_lost() {
             return;
         }
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
@@ -1740,9 +1906,11 @@ impl OverlayRenderer {
         let h = phys_h.clamp(1, max_dim);
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(&gpu.device, &self.config);
-        self.msaa_size = (w, h);
-        self.msaa_view = create_msaa_view(&gpu.device, self.config.format, w, h, self.msaa_samples);
+        if safe_configure_surface(gpu, &self.surface, &mut self.config, true) {
+            self.msaa_size = (w, h);
+            self.msaa_view =
+                create_msaa_view(&gpu.device, self.config.format, w, h, self.msaa_samples);
+        }
     }
 
     fn evict_inactive_hand_textures(&mut self) {
@@ -2195,7 +2363,14 @@ impl OverlayRenderer {
         };
         let suboptimal = frame.suboptimal;
         let tex_size = frame.texture.size();
-        if tex_size.width == 0 || tex_size.height == 0 {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if tex_size.width == 0
+            || tex_size.height == 0
+            || tex_size.width > max_dim
+            || tex_size.height > max_dim
+        {
+            drop(frame);
+            self.reconfigure_surface(gpu, phys_size.0, phys_size.1);
             return false;
         }
         let size_mismatch =
@@ -2302,7 +2477,12 @@ impl OverlayRenderer {
 
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
-        if suboptimal || size_mismatch {
+        if should_reconfigure_after_present(
+            suboptimal,
+            size_mismatch,
+            (self.config.width, self.config.height),
+            &mut self.suboptimal_reconfigured_size,
+        ) {
             self.reconfigure_surface(gpu, phys_size.0, phys_size.1);
         }
         true
@@ -3074,26 +3254,42 @@ pub struct EguiWindow {
     pub state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
     transparent: bool,
+    suboptimal_reconfigured_size: Option<(u32, u32)>,
+    consecutive_surface_errors: u32,
 }
 
 impl EguiWindow {
     pub fn new(gpu: &GpuContext, window: Arc<Window>, transparent: bool) -> Result<Self, String> {
+        if gpu.is_device_lost() {
+            return Err("GPU device lost".into());
+        }
         let size = window.inner_size();
         let surface = gpu
             .instance
             .create_surface(window.clone())
             .map_err(|e| format!("create_surface: {e}"))?;
-        let config = gpu.surface_config(&surface, size.width, size.height, transparent, false);
-        surface.configure(&gpu.device, &config);
+        if !gpu.is_surface_compatible(&surface) {
+            return Err("Surface is incompatible with active GPU adapter".into());
+        }
+        let mut config = gpu.surface_config(&surface, size.width, size.height, transparent, false);
+        if !safe_configure_surface(gpu, &surface, &mut config, transparent) {
+            return Err("Failed to configure egui window surface".into());
+        }
 
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         crate::ui::theme::install_system_fonts(&ctx);
+        let raw_sf = window.scale_factor() as f32;
+        let sf = if raw_sf.is_finite() {
+            raw_sf.clamp(0.5, 8.0)
+        } else {
+            1.0
+        };
         let state = egui_winit::State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
             &window,
-            Some(window.scale_factor() as f32),
+            Some(sf),
             None,
             None,
         );
@@ -3106,6 +3302,8 @@ impl EguiWindow {
             state,
             renderer,
             transparent,
+            suboptimal_reconfigured_size: None,
+            consecutive_surface_errors: 0,
         })
     }
 
@@ -3119,9 +3317,102 @@ impl EguiWindow {
         if self.config.width == w && self.config.height == h {
             return;
         }
-        self.config.width = w;
-        self.config.height = h;
-        self.surface.configure(&gpu.device, &self.config);
+        self.suboptimal_reconfigured_size = None;
+        self.reconfigure_surface(gpu, w, h);
+    }
+
+    fn reconfigure_surface(&mut self, gpu: &GpuContext, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || gpu.is_device_lost() {
+            return false;
+        }
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        self.config.width = width.clamp(1, max_dim);
+        self.config.height = height.clamp(1, max_dim);
+        safe_configure_surface(gpu, &self.surface, &mut self.config, self.transparent)
+    }
+
+    /// Presents a clean transparent frame (useful on Wayland to clear stale surface buffers
+    /// before hiding or resizing a transparent window). Returns `true` if a frame was presented.
+    pub fn clear_transparent(&mut self, gpu: &GpuContext) -> bool {
+        if gpu.is_device_lost() {
+            return false;
+        }
+        let phys = self.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return false;
+        }
+        self.resize(gpu, phys.width, phys.height);
+        if self.config.width == 0 || self.config.height == 0 {
+            return false;
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let cur = self.window.inner_size();
+                self.reconfigure_surface(gpu, cur.width, cur.height);
+                return false;
+            }
+            Err(
+                e @ (wgpu::SurfaceError::Timeout
+                | wgpu::SurfaceError::OutOfMemory
+                | wgpu::SurfaceError::Other),
+            ) => {
+                log::warn!("Egui transparent clear skipped due to surface error ({e:?})");
+                return false;
+            }
+        };
+        let suboptimal = frame.suboptimal;
+        let tex_size = frame.texture.size();
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if tex_size.width == 0
+            || tex_size.height == 0
+            || tex_size.width > max_dim
+            || tex_size.height > max_dim
+        {
+            drop(frame);
+            let cur = self.window.inner_size();
+            self.reconfigure_surface(gpu, cur.width, cur.height);
+            return false;
+        }
+        let size_mismatch =
+            tex_size.width != self.config.width || tex_size.height != self.config.height;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("egui-clear-transparent-encoder"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui-clear-transparent-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+        self.consecutive_surface_errors = 0;
+        if should_reconfigure_after_present(
+            suboptimal,
+            size_mismatch,
+            (self.config.width, self.config.height),
+            &mut self.suboptimal_reconfigured_size,
+        ) {
+            let cur = self.window.inner_size();
+            self.reconfigure_surface(gpu, cur.width, cur.height);
+        }
+        true
     }
 
     pub fn on_window_event(&mut self, event: &winit::event::WindowEvent) -> bool {
@@ -3180,42 +3471,55 @@ impl EguiWindow {
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
                 let cur = self.window.inner_size();
-                if cur.width > 0 && cur.height > 0 {
-                    let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-                    self.config.width = cur.width.clamp(1, max_dim);
-                    self.config.height = cur.height.clamp(1, max_dim);
-                }
-                self.surface.configure(&gpu.device, &self.config);
                 for id in &full_output.textures_delta.free {
                     self.renderer.free_texture(id);
                 }
-                return Some(std::time::Duration::ZERO);
+                if cur.width == 0 || cur.height == 0 {
+                    return None;
+                }
+                let ok = self.reconfigure_surface(gpu, cur.width, cur.height);
+                let retry = surface_error_retry_delay(self.consecutive_surface_errors, ok);
+                return Some(retry);
             }
             Err(
                 e @ (wgpu::SurfaceError::Timeout
                 | wgpu::SurfaceError::OutOfMemory
                 | wgpu::SurfaceError::Other),
             ) => {
+                self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
                 if matches!(e, wgpu::SurfaceError::OutOfMemory) {
-                    log::error!("Egui surface out of GPU memory; retrying next frame");
+                    log::error!("Egui surface out of GPU memory; retrying with backoff");
                 } else {
-                    log::warn!("Egui surface error ({e:?}); retrying next frame");
+                    log::warn!("Egui surface error ({e:?}); retrying with backoff");
                 }
                 for id in &full_output.textures_delta.free {
                     self.renderer.free_texture(id);
                 }
-                let retry = std::time::Duration::from_millis(16);
-                return Some(repaint_delay.map_or(retry, |d| d.min(retry)));
+                let retry = surface_error_retry_delay(self.consecutive_surface_errors, false);
+                return Some(repaint_delay.map_or(retry, |d| d.max(retry)));
             }
         };
         let suboptimal = frame.suboptimal;
         let tex_size = frame.texture.size();
-        if tex_size.width == 0 || tex_size.height == 0 {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if tex_size.width == 0
+            || tex_size.height == 0
+            || tex_size.width > max_dim
+            || tex_size.height > max_dim
+        {
+            drop(frame);
+            self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
+            let cur = self.window.inner_size();
+            self.reconfigure_surface(gpu, cur.width, cur.height);
             for id in &full_output.textures_delta.free {
                 self.renderer.free_texture(id);
             }
-            return Some(std::time::Duration::ZERO);
+            return Some(surface_error_retry_delay(
+                self.consecutive_surface_errors,
+                false,
+            ));
         }
         let size_mismatch =
             tex_size.width != self.config.width || tex_size.height != self.config.height;
@@ -3275,14 +3579,15 @@ impl EguiWindow {
 
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
-        if suboptimal || size_mismatch {
+        self.consecutive_surface_errors = 0;
+        if should_reconfigure_after_present(
+            suboptimal,
+            size_mismatch,
+            (self.config.width, self.config.height),
+            &mut self.suboptimal_reconfigured_size,
+        ) {
             let cur = self.window.inner_size();
-            if cur.width > 0 && cur.height > 0 {
-                let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-                self.config.width = cur.width.clamp(1, max_dim);
-                self.config.height = cur.height.clamp(1, max_dim);
-            }
-            self.surface.configure(&gpu.device, &self.config);
+            self.reconfigure_surface(gpu, cur.width, cur.height);
         }
 
         for id in &full_output.textures_delta.free {
@@ -4634,6 +4939,85 @@ mod tests {
         assert_eq!(
             choose_surface_alpha_mode(&[M::Opaque, M::PostMultiplied], false),
             M::Opaque
+        );
+    }
+
+    #[test]
+    fn present_mode_and_suboptimal_reconfigure_prevent_wayland_swapchain_thrashing() {
+        use wgpu::PresentMode as P;
+
+        // Transparent surfaces prefer Mailbox (non-blocking on Wayland), falling back to Fifo.
+        assert_eq!(
+            choose_surface_present_mode(&[P::Fifo, P::Mailbox], true),
+            P::Mailbox
+        );
+        assert_eq!(choose_surface_present_mode(&[P::Fifo], true), P::Fifo);
+        assert_eq!(choose_surface_present_mode(&[], true), P::Fifo);
+        assert_eq!(
+            choose_surface_present_mode(&[P::Immediate], false),
+            P::Immediate
+        );
+
+        // Suboptimal without size mismatch reconfigures once per size, then stops thrashing.
+        let mut tracker = None;
+        assert!(should_reconfigure_after_present(
+            true,
+            false,
+            (1920, 1080),
+            &mut tracker
+        ));
+        assert!(!should_reconfigure_after_present(
+            true,
+            false,
+            (1920, 1080),
+            &mut tracker
+        ));
+        // A different size or a size mismatch always reconfigures.
+        assert!(should_reconfigure_after_present(
+            true,
+            false,
+            (2560, 1440),
+            &mut tracker
+        ));
+        assert!(should_reconfigure_after_present(
+            false,
+            true,
+            (2560, 1440),
+            &mut tracker
+        ));
+        // Optimal frame resets tracker so a future suboptimal transition reconfigures once again.
+        assert!(!should_reconfigure_after_present(
+            false,
+            false,
+            (2560, 1440),
+            &mut tracker
+        ));
+        assert!(should_reconfigure_after_present(
+            true,
+            false,
+            (2560, 1440),
+            &mut tracker
+        ));
+    }
+
+    #[test]
+    fn surface_error_retry_delay_backs_off_cleanly() {
+        assert_eq!(surface_error_retry_delay(1, true), Duration::ZERO);
+        assert_eq!(
+            surface_error_retry_delay(1, false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            surface_error_retry_delay(2, true),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            surface_error_retry_delay(3, true),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            surface_error_retry_delay(10, true),
+            Duration::from_millis(100)
         );
     }
 }

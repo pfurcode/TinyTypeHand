@@ -670,7 +670,7 @@ mod tests {
         // Empty path and directory path fail cleanly without writing garbage.
         assert!(export_annotations_png(Path::new(""), 64, 64, &ink, &tw).is_err());
         let dir = std::env::temp_dir().join(format!(
-            "tinytypehand_export_test_{}",
+            "tappy_export_test_{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);

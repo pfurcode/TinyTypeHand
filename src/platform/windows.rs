@@ -158,7 +158,7 @@ fn any_visible_window_of_class_contains_point(class_wide: &[u16], px: i32, py: i
 }
 
 /// Returns true when `(x, y)` (physical virtual-screen pixels) lies on the Windows taskbar
-/// (including auto-hidden taskbars), an open Win32 popup menu (such as the TinyTypeHand tray
+/// (including auto-hidden taskbars), an open Win32 popup menu (such as the Tappy tray
 /// context menu), or the Windows 10/11 system tray overflow flyout.
 pub fn is_in_system_bar(x: f64, y: f64) -> bool {
     if !x.is_finite() || !y.is_finite() {
@@ -807,7 +807,7 @@ impl InputHook {
         let (init_tx, init_rx) = mpsc::channel::<bool>();
 
         match thread::Builder::new()
-            .name("tinytypehand-win-hooks".into())
+            .name("tappy-win-hooks".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 tid_for_thread.store(tid, Ordering::SeqCst);
@@ -911,7 +911,7 @@ impl InputHook {
             self.shared.typing_mode.store(false, Ordering::SeqCst);
             self.shared.keys_pass_through.store(false, Ordering::SeqCst);
             set_high_res_timer(false);
-            // Unhook WH_MOUSE_LL / WH_KEYBOARD_LL completely while inactive so TinyTypeHand
+            // Unhook WH_MOUSE_LL / WH_KEYBOARD_LL completely while inactive so Tappy
             // adds zero system-wide input latency and zero idle wakeups in the tray.
             self.stop_hook_thread();
         }

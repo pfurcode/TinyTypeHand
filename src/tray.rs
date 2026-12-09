@@ -1,6 +1,8 @@
 use crate::pointer_style::AssetStore;
 use crate::preferences::{Preferences, Shortcut};
 use std::cell::RefCell;
+#[cfg(any(target_os = "linux", test))]
+use std::path::{Path, PathBuf};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -82,7 +84,9 @@ impl TrayAppliedState {
 }
 
 pub struct TrayController {
-    tray: TrayIcon,
+    tray: Option<TrayIcon>,
+    #[cfg(target_os = "linux")]
+    temp_icon_dir: Option<PathBuf>,
     toggle_item: MenuItem,
     clear_item: MenuItem,
     hold_item: CheckMenuItem,
@@ -104,15 +108,18 @@ pub struct TrayController {
 
 #[cfg(target_os = "linux")]
 fn ensure_gtk_initialized() -> Result<(), String> {
-    if gtk::is_initialized() {
+    if gtk::is_initialized_main_thread() {
         return Ok(());
+    }
+    if gtk::is_initialized() {
+        return Err("GTK was initialized on a non-main thread".to_string());
     }
     gtk::init().map_err(|e| format!("GTK init failed: {e}"))
 }
 
 #[cfg(target_os = "linux")]
 fn pump_gtk_events(max_iters: usize) {
-    if !gtk::is_initialized() {
+    if !gtk::is_initialized_main_thread() {
         return;
     }
     for _ in 0..max_iters {
@@ -120,6 +127,59 @@ fn pump_gtk_events(max_iters: usize) {
             break;
         }
         gtk::main_iteration_do(false);
+    }
+}
+
+/// Builds a per-process Linux tray icon temp directory so `tray-icon`'s `tray-icon-1-*.png`
+/// files never collide with other `tray-icon`/Tauri apps sharing `$XDG_RUNTIME_DIR/tray-icon`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_tray_icon_dir_in(base: &Path, pid: u32) -> PathBuf {
+    base.join("tappy-tray").join(format!("pid-{pid}"))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_tray_icon_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join("tappy-tray");
+    // Best-effort cleanup of stale per-PID dirs left behind after crashes.
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(pid_str) = name.strip_prefix("pid-") {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            }
+        }
+    }
+    let dir = linux_tray_icon_dir_in(&base, std::process::id());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("Failed to create Linux tray icon temp dir {:?}: {e}", dir);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(dir)
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -145,77 +205,149 @@ impl TrayController {
             prefs,
         );
 
-        let menu = Menu::new();
-        let toggle_item = MenuItem::new(&initial_state.toggle_label, true, None);
-        let clear_item = MenuItem::new(&initial_state.clear_label, true, None);
-        let hold_item = CheckMenuItem::new(
-            "Hold Annotations",
-            true,
-            initial_state.hold_mode,
-            None,
-        );
-        let spotlight_item = CheckMenuItem::new(
-            "Cursor Spotlight",
-            true,
-            initial_state.spotlight_mode,
-            None,
-        );
-        let save_board_item = MenuItem::new("Save Current Board", true, None);
-        let sound_item = CheckMenuItem::new("Tap Sound", true, initial_state.sound_on, None);
-        // On Windows, Win32 `AppendMenuW` treats `&` as an underlined mnemonic prefix and strips
-        // it unless doubled (`&&`).
-        let tutorial_label = if cfg!(target_os = "windows") {
-            "Tutorial && Controls…"
-        } else {
-            "Tutorial & Controls…"
-        };
-        let tutorial_item = MenuItem::new(tutorial_label, true, None);
-        let settings_item = MenuItem::new("Settings…", true, None);
-        let quit_item = MenuItem::new("Quit TinyTypeHand", true, None);
+        #[cfg(target_os = "linux")]
+        let temp_icon_dir = prepare_linux_tray_icon_dir();
 
-        let toggle_id = toggle_item.id().clone();
-        let clear_id = clear_item.id().clone();
-        let hold_id = hold_item.id().clone();
-        let spotlight_id = spotlight_item.id().clone();
-        let save_board_id = save_board_item.id().clone();
-        let sound_id = sound_item.id().clone();
-        let tutorial_id = tutorial_item.id().clone();
-        let settings_id = settings_item.id().clone();
-        let quit_id = quit_item.id().clone();
+        // Guard menu/tray construction with `catch_unwind` so a missing `libayatana-appindicator`,
+        // absent D-Bus `StatusNotifierWatcher`, or GTK/muda failure on Linux degrades cleanly to
+        // `Err` instead of bringing down Tappy.
+        let build_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let menu = Menu::new();
+            let toggle_item = MenuItem::new(&initial_state.toggle_label, true, None);
+            let clear_item = MenuItem::new(&initial_state.clear_label, true, None);
+            let hold_item = CheckMenuItem::new(
+                "Hold Annotations",
+                true,
+                initial_state.hold_mode,
+                None,
+            );
+            let spotlight_item = CheckMenuItem::new(
+                "Cursor Spotlight",
+                true,
+                initial_state.spotlight_mode,
+                None,
+            );
+            let save_board_item = MenuItem::new("Save Current Board", true, None);
+            let sound_item = CheckMenuItem::new("Tap Sound", true, initial_state.sound_on, None);
+            // On Windows, Win32 `AppendMenuW` treats `&` as an underlined mnemonic prefix and strips
+            // it unless doubled (`&&`).
+            let tutorial_label = if cfg!(target_os = "windows") {
+                "Tutorial && Controls…"
+            } else {
+                "Tutorial & Controls…"
+            };
+            let tutorial_item = MenuItem::new(tutorial_label, true, None);
+            let settings_item = MenuItem::new("Settings…", true, None);
+            let quit_item = MenuItem::new("Quit Tappy", true, None);
 
-        let append = |item: &dyn tray_icon::menu::IsMenuItem, name: &str| {
-            if let Err(e) = menu.append(item) {
-                log::warn!("Failed to append tray menu item '{name}': {e}");
+            let toggle_id = toggle_item.id().clone();
+            let clear_id = clear_item.id().clone();
+            let hold_id = hold_item.id().clone();
+            let spotlight_id = spotlight_item.id().clone();
+            let save_board_id = save_board_item.id().clone();
+            let sound_id = sound_item.id().clone();
+            let tutorial_id = tutorial_item.id().clone();
+            let settings_id = settings_item.id().clone();
+            let quit_id = quit_item.id().clone();
+
+            let append = |item: &dyn tray_icon::menu::IsMenuItem, name: &str| {
+                if let Err(e) = menu.append(item) {
+                    log::warn!("Failed to append tray menu item '{name}': {e}");
+                }
+            };
+            append(&toggle_item, "toggle");
+            append(&clear_item, "clear");
+            append(&PredefinedMenuItem::separator(), "sep1");
+            append(&hold_item, "hold");
+            append(&spotlight_item, "spotlight");
+            append(&save_board_item, "save_board");
+            append(&PredefinedMenuItem::separator(), "sep2");
+            append(&sound_item, "sound");
+            append(&PredefinedMenuItem::separator(), "sep3");
+            append(&tutorial_item, "tutorial");
+            append(&settings_item, "settings");
+            append(&PredefinedMenuItem::separator(), "sep4");
+            append(&quit_item, "quit");
+
+            let builder = TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
+                .with_tooltip(initial_state.tooltip())
+                .with_icon(icon_off.clone())
+                .with_icon_as_template(cfg!(target_os = "macos"));
+            #[cfg(target_os = "linux")]
+            let builder = if let Some(ref dir) = temp_icon_dir {
+                builder.with_temp_dir_path(dir)
+            } else {
+                builder
+            };
+            let tray = builder
+                .build()
+                .map_err(|e| format!("tray build failed: {e}"))?;
+
+            Ok::<_, String>((
+                tray,
+                toggle_item,
+                clear_item,
+                hold_item,
+                spotlight_item,
+                sound_item,
+                toggle_id,
+                clear_id,
+                hold_id,
+                spotlight_id,
+                save_board_id,
+                sound_id,
+                tutorial_id,
+                settings_id,
+                quit_id,
+            ))
+        }));
+
+        let (
+            tray,
+            toggle_item,
+            clear_item,
+            hold_item,
+            spotlight_item,
+            sound_item,
+            toggle_id,
+            clear_id,
+            hold_id,
+            spotlight_id,
+            save_board_id,
+            sound_id,
+            tutorial_id,
+            settings_id,
+            quit_id,
+        ) = match build_res {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(ref dir) = temp_icon_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(e);
+            }
+            Err(payload) => {
+                #[cfg(target_os = "linux")]
+                if let Some(ref dir) = temp_icon_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(format!(
+                    "tray initialization panicked: {}",
+                    format_panic_payload(payload.as_ref())
+                ));
             }
         };
-        append(&toggle_item, "toggle");
-        append(&clear_item, "clear");
-        append(&PredefinedMenuItem::separator(), "sep1");
-        append(&hold_item, "hold");
-        append(&spotlight_item, "spotlight");
-        append(&save_board_item, "save_board");
-        append(&PredefinedMenuItem::separator(), "sep2");
-        append(&sound_item, "sound");
-        append(&PredefinedMenuItem::separator(), "sep3");
-        append(&tutorial_item, "tutorial");
-        append(&settings_item, "settings");
-        append(&PredefinedMenuItem::separator(), "sep4");
-        append(&quit_item, "quit");
-
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip(initial_state.tooltip())
-            .with_icon(icon_off.clone())
-            .with_icon_as_template(cfg!(target_os = "macos"))
-            .build()
-            .map_err(|e| format!("tray build failed: {e}"))?;
 
         #[cfg(target_os = "linux")]
         pump_gtk_events(16);
 
         Ok(Self {
-            tray,
+            tray: Some(tray),
+            #[cfg(target_os = "linux")]
+            temp_icon_dir,
             toggle_item,
             clear_item,
             hold_item,
@@ -244,6 +376,9 @@ impl TrayController {
         spotlight_mode: bool,
         prefs: &Preferences,
     ) {
+        let Some(ref tray) = self.tray else {
+            return;
+        };
         let next = TrayAppliedState::from_inputs(
             active,
             click_through,
@@ -261,20 +396,20 @@ impl TrayController {
             } else {
                 &self.icon_off
             };
-            if let Err(e) = self.tray.set_icon(Some(icon.clone())) {
+            if let Err(e) = tray.set_icon(Some(icon.clone())) {
                 log::warn!("Failed to update tray icon: {e}");
                 icon_ok = false;
             } else {
                 #[cfg(target_os = "macos")]
                 {
-                    self.tray.set_icon_as_template(true);
+                    tray.set_icon_as_template(true);
                 }
             }
         }
         let mut tooltip_ok = true;
         if diff.tooltip_changed {
             let tip = next.tooltip();
-            if let Err(e) = self.tray.set_tooltip(Some(tip)) {
+            if let Err(e) = tray.set_tooltip(Some(tip)) {
                 log::warn!("Failed to update tray tooltip: {e}");
                 tooltip_ok = false;
             }
@@ -352,17 +487,36 @@ impl TrayController {
     }
 }
 
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref tray) = self.tray {
+                let _ = tray.set_visible(false);
+            }
+            // Drop `TrayIcon` BEFORE pumping GTK events so `libayatana-appindicator`
+            // immediately flushes its `Passive` status over D-Bus and Waybar removes the
+            // tray icon cleanly without leaving a ghost icon until D-Bus timeout.
+            self.tray.take();
+            pump_gtk_events(16);
+            if let Some(dir) = self.temp_icon_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
 fn tooltip_text_for(active: bool, click_through: bool, double_shift_enabled: bool) -> &'static str {
     if active && click_through {
         if double_shift_enabled {
-            "TinyTypeHand clicks go through — double-tap Shift to tap again"
+            "Tappy clicks go through — double-tap Shift to tap again"
         } else {
-            "TinyTypeHand clicks go through — click tray icon to turn off"
+            "Tappy clicks go through — click tray icon to turn off"
         }
     } else if active {
-        "TinyTypeHand is on — click to turn off, right-click for menu"
+        "Tappy is on — click to turn off, right-click for menu"
     } else {
-        "TinyTypeHand — click to turn on, right-click for menu"
+        "Tappy — click to turn on, right-click for menu"
     }
 }
 
@@ -556,10 +710,19 @@ fn fallback_icon(active: bool) -> Result<Icon, String> {
         };
         (windows_tray_icon_size(), rgb)
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let (size, rgb) = {
         let _ = active;
         (18u32, [255, 255, 255])
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (size, rgb) = {
+        let rgb = if active {
+            [167, 139, 250]
+        } else {
+            [242, 242, 247]
+        };
+        (22u32, rgb)
     };
     let rgba = fallback_icon_rgba_colored(size, rgb);
     Icon::from_rgba(rgba, size, size).map_err(|e| format!("fallback tray icon failed: {e}"))
@@ -671,5 +834,25 @@ mod tests {
         assert!(d_up.hold_changed);
         assert!(d_up.spotlight_changed);
         assert!(d_up.sound_changed);
+    }
+
+    #[test]
+    fn linux_tray_icon_dir_is_scoped_per_app_and_pid() {
+        let base = Path::new("/run/user/1000");
+        let a = linux_tray_icon_dir_in(base, 4242);
+        let b = linux_tray_icon_dir_in(base, 9999);
+        assert_ne!(a, b);
+        assert!(a.starts_with(base.join("tappy-tray")));
+        assert_eq!(a.file_name().and_then(|n| n.to_str()), Some("pid-4242"));
+    }
+
+    #[test]
+    fn format_panic_payload_handles_str_string_and_unknown() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("libayatana missing");
+        assert_eq!(format_panic_payload(s.as_ref()), "libayatana missing");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("gtk init boom"));
+        assert_eq!(format_panic_payload(owned.as_ref()), "gtk init boom");
+        let other: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(format_panic_payload(other.as_ref()), "unknown panic");
     }
 }

@@ -1,8 +1,8 @@
-# TinyTypeHand
+# Tappy
 
 **A tiny hand on a stick that points, taps, draws, and types live on your screen.**
 
-TinyTypeHand is a cross-platform Rust screen pointer, annotation, and mechanical typewriter overlay inspired by [TinyHand](https://github.com/nilbuild/tinyhand). Built with pure Rust (`winit` + `wgpu` + `egui` + `tray-icon` + `global-hotkey` + `rodio`), it runs natively on **macOS**, **Linux**, and **Windows**.
+Tappy is a cross-platform Rust screen pointer, annotation, and mechanical typewriter overlay inspired by [TinyHand](https://github.com/nilbuild/tinyhand). Built with pure Rust (`winit` + `wgpu` + `egui` + `tray-icon` + `global-hotkey` + `rodio`), it runs natively on **macOS**, **Linux**, and **Windows**.
 
 ---
 
@@ -20,7 +20,7 @@ TinyTypeHand is a cross-platform Rust screen pointer, annotation, and mechanical
 - **Floating Dark-Glass Toolbar** — Auto-reveals at the bottom center of the active display to switch pinned hands, pick ink colors, toggle Highlighter, Eraser, Hold, Spotlight, Undo/Redo, Clear, Boards, Quick Phrases, tap sounds, Settings, or exit.
 - **15 Tap Sound Effects** — Played on a dedicated non-blocking `rodio` audio thread.
 - **System Tray & Global Hotkeys** — Always a keystroke away (`Ctrl+Alt+H` toggle, `Ctrl+Alt+X` clear, `Esc` cancel/clear & exit), plus tray toggles for Hold Annotations, Cursor Spotlight, and Save Current Board.
-- **CLI & URL Automation** — Control a running instance from scripts, window-manager keybinds, or stream decks via CLI commands, `tinytypehand://` URLs, and `state.json` mirroring.
+- **CLI & URL Automation** — Control a running instance from scripts, window-manager keybinds, or stream decks via CLI commands, `tappy://` URLs, and `state.json` mirroring.
 
 ---
 
@@ -55,14 +55,14 @@ Requires [Rust](https://rustup.rs/) (stable toolchain).
 Install the required system libraries first:
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf gtk3 libayatana-appindicator alsa-lib libxdo vulkan-icd-loader
+sudo pacman -S --needed base-devel pkgconf gtk3 libayatana-appindicator alsa-lib libxkbcommon vulkan-icd-loader
 ```
 
 Then clone and build:
 
 ```sh
-git clone https://github.com/pfurcode/TinyTypeHand.git
-cd TinyTypeHand
+git clone https://github.com/pfurcode/tappy.git
+cd tappy
 cargo build --release
 ```
 
@@ -74,63 +74,78 @@ cargo run --release
 cargo install --path .
 ```
 
+For **Hyprland / Omarchy** (Wayland), Tappy auto-injects its floating/transparent window rules over Hyprland IPC on startup. To add persistent `Super+Alt+H` / `Super+Alt+X` / `Super+Alt+C` keybinds and autostart:
+
+- **Lua-config Hyprland (`hyprland.lua`):**
+  ```sh
+  cp hypr/tappy.lua ~/.config/hypr/tappy.lua
+  echo 'dofile((os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/hypr/tappy.lua")' >> ~/.config/hypr/hyprland.lua
+  hyprctl reload
+  ```
+- **Hyprlang Hyprland (`hyprland.conf`, Hyprland 0.53+):**
+  ```sh
+  cp hypr/tappy.conf ~/.config/hypr/tappy.conf
+  echo 'source = ~/.config/hypr/tappy.conf' >> ~/.config/hypr/hyprland.conf
+  hyprctl reload
+  ```
+
 ### macOS & Windows
 
 On **Windows**, install the [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (MSVC toolchain) and [Rust](https://rustup.rs/), then run:
 
 ```sh
-git clone https://github.com/pfurcode/TinyTypeHand.git
-cd TinyTypeHand
+git clone https://github.com/pfurcode/tappy.git
+cd tappy
 cargo run --release
 ```
 
-> **Windows packaging note:** When copying `target/release/tinytypehand.exe` to another folder, keep the `assets/` directory next to `tinytypehand.exe` so built-in hands, tray icons, and tap sounds are found automatically.
+> **Windows packaging note:** When copying `target/release/tappy.exe` to another folder, keep the `assets/` directory next to `tappy.exe` so built-in hands, tray icons, and tap sounds are found automatically.
 
 ---
 
 ## CLI & Automation
 
-If TinyTypeHand is already running, CLI commands forward straight to the live instance over IPC; otherwise they launch TinyTypeHand with that command.
+If Tappy is already running, CLI commands forward straight to the live instance over IPC; otherwise they launch Tappy with that command.
 
 ```sh
-tinytypehand                          # Start in the system tray
-tinytypehand toggle                   # Turn pointer on or off
-tinytypehand on                       # Turn pointer on
-tinytypehand off                      # Turn pointer off
-tinytypehand clear                    # Clear on-screen ink and typed strips
-tinytypehand hold [on|off|toggle]          # Pin/hold drawings & typed text on screen
-tinytypehand spotlight [on|off|toggle]     # Toggle cursor spotlight focus dimmer
-tinytypehand spotlight-shape [circle|slit|rect|next] # Switch Spotlight Stage shape
-tinytypehand spotlight-pin [on|off|toggle] # Pin or unpin Spotlight in place
-tinytypehand add-stop [caption]            # Drop a numbered Focus Stop at cursor
-tinytypehand next-stop                     # Glide Spotlight to next Focus Stop
-tinytypehand prev-stop                     # Glide Spotlight to previous Focus Stop
-tinytypehand clear-stops                   # Clear all Focus Stops
-tinytypehand export-png [path]             # Export current ink & text as transparent PNG
-tinytypehand eraser [on|off|toggle]        # Toggle selective eraser mode
-tinytypehand click-through [on|off|toggle] # Toggle click-through / interact mode (alias: interact)
-tinytypehand undo                          # Undo last stroke or typed strip
-tinytypehand redo                          # Redo last undone annotation
-tinytypehand save-board [name]             # Save current annotations as a named board
-tinytypehand load-board <name>             # Restore a saved board
-tinytypehand delete-board <name>           # Delete a saved board
-tinytypehand style robot                   # Switch to a hand (or 'laser') and turn on
-tinytypehand sound [on|off|toggle]         # Toggle tap sound (default: toggle)
-tinytypehand type "Hello, world!"          # Auto-type a phrase with typewriter animation
-tinytypehand settings                      # Open the Settings window
-tinytypehand tinytypehand://toggle         # URL-style command (tinyhand:// also supported)
+tappy                          # Start in the system tray
+tappy toggle                   # Turn pointer on or off
+tappy on                       # Turn pointer on
+tappy off                      # Turn pointer off
+tappy clear                    # Clear on-screen ink and typed strips
+tappy hold [on|off|toggle]          # Pin/hold drawings & typed text on screen
+tappy spotlight [on|off|toggle]     # Toggle cursor spotlight focus dimmer
+tappy spotlight-shape [circle|slit|rect|next] # Switch Spotlight Stage shape
+tappy spotlight-pin [on|off|toggle] # Pin or unpin Spotlight in place
+tappy add-stop [caption]            # Drop a numbered Focus Stop at cursor
+tappy next-stop                     # Glide Spotlight to next Focus Stop
+tappy prev-stop                     # Glide Spotlight to previous Focus Stop
+tappy clear-stops                   # Clear all Focus Stops
+tappy export-png [path]             # Export current ink & text as transparent PNG
+tappy eraser [on|off|toggle]        # Toggle selective eraser mode
+tappy click-through [on|off|toggle] # Toggle click-through / interact mode (alias: interact)
+tappy undo                          # Undo last stroke or typed strip
+tappy redo                          # Redo last undone annotation
+tappy save-board [name]             # Save current annotations as a named board
+tappy load-board <name>             # Restore a saved board
+tappy delete-board <name>           # Delete a saved board
+tappy style robot                   # Switch to a hand (or 'laser') and turn on
+tappy sound [on|off|toggle]         # Toggle tap sound (default: toggle)
+tappy type "Hello, world!"          # Auto-type a phrase with typewriter animation
+tappy settings                      # Open the Settings window
+tappy tappy://toggle                # URL-style command (tinyhand:// also supported)
 ```
 
-Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and available `styles`) is mirrored to `state.json` inside the platform's local app-data directory (e.g. `~/.local/share/tinytypehand/state.json` on Linux, `~/Library/Application Support/dev.tinytypehand.TinyTypeHand/state.json` on macOS, `%LOCALAPPDATA%\tinytypehand\TinyTypeHand\data\state.json` on Windows).
+Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and available `styles`) is mirrored to `state.json` inside the platform's local app-data directory (e.g. `~/.local/share/tappy/state.json` on Linux, `~/Library/Application Support/dev.tappy.Tappy/state.json` on macOS, `%LOCALAPPDATA%\tappy\Tappy\data\state.json` on Windows).
 
 ---
 
 ## Platform Notes
 
-- **macOS**: Grant **Accessibility** permission when prompted so TinyTypeHand can intercept clicks (`CGEventTap`) and hide the system cursor cleanly.
+- **macOS**: Grant **Accessibility** permission when prompted so Tappy can intercept clicks (`CGEventTap`) and hide the system cursor cleanly.
 - **Linux (X11 / Wayland / Omarchy)**:
-  - On **X11**, TinyTypeHand uses `XFixes` cursor hiding, `XShape` input pass-through, and pointer polling.
-  - On **Wayland** (including **Hyprland / Omarchy**), TinyTypeHand supports native Wayland overlays and Hyprland IPC window placement (see [`hypr/tinytypehand.lua`](hypr/tinytypehand.lua) for Lua-config Hyprland, or [`hypr/tinytypehand.conf`](hypr/tinytypehand.conf) for hyprlang, for ready-to-source window rules and `toggle` / `clear` / `click-through` keybinds); you can also force XWayland with `WINIT_UNIX_BACKEND=x11 tinytypehand` if you prefer X11 input-shape behavior.
+  - On **X11**, Tappy uses `XFixes` cursor hiding, `XShape` input pass-through, X11 global hotkeys, and pointer polling.
+  - On **Wayland** (including **Hyprland / Omarchy**), Tappy supports native Wayland overlays, Waybar AppIndicator tray (`gtk3` + `libayatana-appindicator`), and automatic Hyprland IPC window rules & placement. Because Wayland blocks app-side global key grabs, bind `tappy toggle`, `tappy clear`, and `tappy click-through` in your compositor (see [`hypr/tappy.lua`](hypr/tappy.lua) for Lua-config Hyprland or [`hypr/tappy.conf`](hypr/tappy.conf) for hyprlang). If your system lacks a working Vulkan ICD, Tappy automatically falls back to software Vulkan or OpenGL/EGL (you can also set `WGPU_BACKEND=gl` explicitly, or `WINIT_UNIX_BACKEND=x11 tappy` to force XWayland).
 - **Windows**: Uses dynamically managed `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks (active only while the overlay is on), Per-Monitor DPI v2 coordinate scaling, DWM-transparent `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` overlays, theme-aware system tray icons, and a per-session single-instance guard. On European AltGr keyboards, AltGr typing works natively in the live typewriter.
 
 ---

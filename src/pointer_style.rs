@@ -1171,7 +1171,7 @@ mod tests {
 
     #[test]
     fn decode_image_bounded_rejects_corrupt_and_empty_files() {
-        let dir = std::env::temp_dir().join("tinytypehand_test_decode");
+        let dir = std::env::temp_dir().join("tappy_test_decode");
         let _ = fs::create_dir_all(&dir);
 
         let empty = dir.join("empty.png");
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn disk_thumb_cache_hit_stale_corrupt_and_invalidation() {
         let dir = std::env::temp_dir().join(format!(
-            "tinytypehand_test_thumb_cache_{}",
+            "tappy_test_thumb_cache_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

@@ -43,7 +43,7 @@ pub enum Command {
 
 fn strip_url_scheme(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    for prefix in ["tinytypehand://", "tinyhand://"] {
+    for prefix in ["tappy://", "tinyhand://"] {
         if trimmed.len() >= prefix.len()
             && trimmed
                 .as_bytes()
@@ -57,7 +57,7 @@ fn strip_url_scheme(raw: &str) -> Option<&str> {
 }
 
 impl Command {
-    /// Parses a `tinytypehand://...` or `tinyhand://...` URL into a `Command`.
+    /// Parses a `tappy://...` or `tinyhand://...` URL into a `Command`.
     pub fn from_url(raw: &str) -> Option<Self> {
         let rest = strip_url_scheme(raw)?;
         if rest.len() >= 5
@@ -214,52 +214,52 @@ impl Command {
 
     pub fn to_wire(&self) -> String {
         match self {
-            Self::On => "tinytypehand://on".into(),
-            Self::Off => "tinytypehand://off".into(),
-            Self::Toggle => "tinytypehand://toggle".into(),
-            Self::Clear => "tinytypehand://clear".into(),
-            Self::Style(id) => format!("tinytypehand://style/{}", percent_encode(id)),
-            Self::SoundOn => "tinytypehand://sound/on".into(),
-            Self::SoundOff => "tinytypehand://sound/off".into(),
-            Self::SoundToggle => "tinytypehand://sound/toggle".into(),
-            Self::Hold(Some(true)) => "tinytypehand://hold/on".into(),
-            Self::Hold(Some(false)) => "tinytypehand://hold/off".into(),
-            Self::Hold(None) => "tinytypehand://hold/toggle".into(),
-            Self::Spotlight(Some(true)) => "tinytypehand://spotlight/on".into(),
-            Self::Spotlight(Some(false)) => "tinytypehand://spotlight/off".into(),
-            Self::Spotlight(None) => "tinytypehand://spotlight/toggle".into(),
-            Self::SpotlightShape(Some(sh)) => format!("tinytypehand://spotlight-shape/{}", sh.id()),
-            Self::SpotlightShape(None) => "tinytypehand://spotlight-shape/next".into(),
-            Self::SpotlightPin(Some(true)) => "tinytypehand://spotlight-pin/on".into(),
-            Self::SpotlightPin(Some(false)) => "tinytypehand://spotlight-pin/off".into(),
-            Self::SpotlightPin(None) => "tinytypehand://spotlight-pin/toggle".into(),
-            Self::AddStop(Some(cap)) => format!("tinytypehand://add-stop/{}", percent_encode(cap)),
-            Self::AddStop(None) => "tinytypehand://add-stop".into(),
-            Self::NextStop => "tinytypehand://next-stop".into(),
-            Self::PrevStop => "tinytypehand://prev-stop".into(),
-            Self::ClearStops => "tinytypehand://clear-stops".into(),
-            Self::ExportPng(Some(p)) => format!("tinytypehand://export-png/{}", percent_encode(p)),
-            Self::ExportPng(None) => "tinytypehand://export-png".into(),
-            Self::Eraser(Some(true)) => "tinytypehand://eraser/on".into(),
-            Self::Eraser(Some(false)) => "tinytypehand://eraser/off".into(),
-            Self::Eraser(None) => "tinytypehand://eraser/toggle".into(),
-            Self::ClickThrough(Some(true)) => "tinytypehand://click-through/on".into(),
-            Self::ClickThrough(Some(false)) => "tinytypehand://click-through/off".into(),
-            Self::ClickThrough(None) => "tinytypehand://click-through/toggle".into(),
-            Self::Undo => "tinytypehand://undo".into(),
-            Self::Redo => "tinytypehand://redo".into(),
+            Self::On => "tappy://on".into(),
+            Self::Off => "tappy://off".into(),
+            Self::Toggle => "tappy://toggle".into(),
+            Self::Clear => "tappy://clear".into(),
+            Self::Style(id) => format!("tappy://style/{}", percent_encode(id)),
+            Self::SoundOn => "tappy://sound/on".into(),
+            Self::SoundOff => "tappy://sound/off".into(),
+            Self::SoundToggle => "tappy://sound/toggle".into(),
+            Self::Hold(Some(true)) => "tappy://hold/on".into(),
+            Self::Hold(Some(false)) => "tappy://hold/off".into(),
+            Self::Hold(None) => "tappy://hold/toggle".into(),
+            Self::Spotlight(Some(true)) => "tappy://spotlight/on".into(),
+            Self::Spotlight(Some(false)) => "tappy://spotlight/off".into(),
+            Self::Spotlight(None) => "tappy://spotlight/toggle".into(),
+            Self::SpotlightShape(Some(sh)) => format!("tappy://spotlight-shape/{}", sh.id()),
+            Self::SpotlightShape(None) => "tappy://spotlight-shape/next".into(),
+            Self::SpotlightPin(Some(true)) => "tappy://spotlight-pin/on".into(),
+            Self::SpotlightPin(Some(false)) => "tappy://spotlight-pin/off".into(),
+            Self::SpotlightPin(None) => "tappy://spotlight-pin/toggle".into(),
+            Self::AddStop(Some(cap)) => format!("tappy://add-stop/{}", percent_encode(cap)),
+            Self::AddStop(None) => "tappy://add-stop".into(),
+            Self::NextStop => "tappy://next-stop".into(),
+            Self::PrevStop => "tappy://prev-stop".into(),
+            Self::ClearStops => "tappy://clear-stops".into(),
+            Self::ExportPng(Some(p)) => format!("tappy://export-png/{}", percent_encode(p)),
+            Self::ExportPng(None) => "tappy://export-png".into(),
+            Self::Eraser(Some(true)) => "tappy://eraser/on".into(),
+            Self::Eraser(Some(false)) => "tappy://eraser/off".into(),
+            Self::Eraser(None) => "tappy://eraser/toggle".into(),
+            Self::ClickThrough(Some(true)) => "tappy://click-through/on".into(),
+            Self::ClickThrough(Some(false)) => "tappy://click-through/off".into(),
+            Self::ClickThrough(None) => "tappy://click-through/toggle".into(),
+            Self::Undo => "tappy://undo".into(),
+            Self::Redo => "tappy://redo".into(),
             Self::SaveBoard(Some(name)) => {
-                format!("tinytypehand://save-board/{}", percent_encode(name))
+                format!("tappy://save-board/{}", percent_encode(name))
             }
-            Self::SaveBoard(None) => "tinytypehand://save-board".into(),
+            Self::SaveBoard(None) => "tappy://save-board".into(),
             Self::LoadBoard(name) => {
-                format!("tinytypehand://load-board/{}", percent_encode(name))
+                format!("tappy://load-board/{}", percent_encode(name))
             }
             Self::DeleteBoard(name) => {
-                format!("tinytypehand://delete-board/{}", percent_encode(name))
+                format!("tappy://delete-board/{}", percent_encode(name))
             }
-            Self::Settings => "tinytypehand://settings".into(),
-            Self::Type(text) => format!("tinytypehand://type/{}", percent_encode(text)),
+            Self::Settings => "tappy://settings".into(),
+            Self::Type(text) => format!("tappy://type/{}", percent_encode(text)),
         }
     }
 }
@@ -305,10 +305,10 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 fn read_bounded_ipc_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_IPC_BYTES {
         log::warn!(
-            "Ignoring oversized or non-regular IPC file {:?} ({} bytes)",
+            "Ignoring oversized, symlinked, or non-regular IPC file {:?} ({} bytes)",
             path,
             meta.len()
         );
@@ -510,6 +510,11 @@ impl Automation {
             log::warn!("Failed to create IPC queue dir {:?}: {e}", queue_dir);
             return false;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&queue_dir, fs::Permissions::from_mode(0o700));
+        }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -605,6 +610,24 @@ impl Automation {
     }
 }
 
+/// Parses Linux `/proc/<pid>/stat` and returns `true` if the process is a zombie (`Z`) or
+/// dead (`X`/`x`). On Linux, `kill(pid, 0)` still returns `0` for unreaped zombie processes,
+/// which would otherwise leave a stale `state.json` blocking CLI launches.
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat_indicates_dead(stat: &str) -> bool {
+    // Format: `<pid> (<comm>) <state> <ppid> ...`
+    // `<comm>` can contain spaces and parentheses, so locate the LAST `)`.
+    let Some(close_paren) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[close_paren + 1..]
+        .trim_start()
+        .as_bytes()
+        .first()
+        .copied();
+    matches!(state, Some(b'Z' | b'X' | b'x'))
+}
+
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -619,11 +642,33 @@ fn is_process_alive(pid: u32) -> bool {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         let res = unsafe { kill(pid as i32, 0) };
-        if res == 0 {
-            return true;
+        let exists = if res == 0 {
+            true
+        } else {
+            // EPERM (1 on macOS & Linux) means the process exists but belongs to another user.
+            std::io::Error::last_os_error().raw_os_error() == Some(1)
+        };
+        if !exists {
+            return false;
         }
-        // EPERM (1 on macOS & Linux) means the process exists but belongs to another user.
-        std::io::Error::last_os_error().raw_os_error() == Some(1)
+        #[cfg(target_os = "linux")]
+        {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    if proc_stat_indicates_dead(&stat) {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Only treat missing `/proc/<pid>/stat` as exited when `/proc` is mounted.
+                    if Path::new("/proc/self").exists() {
+                        return false;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        true
     }
     #[cfg(windows)]
     {
@@ -657,7 +702,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "tinytypehand_automation_test_{tag}_{}_{}",
+            "tappy_automation_test_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -669,7 +714,7 @@ mod tests {
     fn parse_urls() {
         assert_eq!(Command::from_url("tinyhand://toggle"), Some(Command::Toggle));
         assert_eq!(
-            Command::from_url("tinytypehand://style/robot"),
+            Command::from_url("tappy://style/robot"),
             Some(Command::Style("robot".into()))
         );
         assert_eq!(
@@ -693,7 +738,7 @@ mod tests {
     #[test]
     fn parse_urls_case_insensitive_scheme_and_utf8_percent_decoding() {
         assert_eq!(
-            Command::from_url("TinyTypeHand://Toggle"),
+            Command::from_url("Tappy://Toggle"),
             Some(Command::Toggle)
         );
         assert_eq!(
@@ -702,7 +747,7 @@ mod tests {
         );
         // Literal '+' stays '+' in RFC 3986 path segments; '%2B' decodes to '+'
         assert_eq!(
-            Command::from_url("tinytypehand://type/C++%20%2B%20Rust"),
+            Command::from_url("tappy://type/C++%20%2B%20Rust"),
             Some(Command::Type("C++ + Rust".into()))
         );
         // Multi-byte UTF-8 (Polish + emoji)
@@ -716,11 +761,11 @@ mod tests {
 
         // Malformed / truncated percent escapes do not panic
         assert_eq!(
-            Command::from_url("tinytypehand://type/50%"),
+            Command::from_url("tappy://type/50%"),
             Some(Command::Type("50%".into()))
         );
         assert_eq!(
-            Command::from_url("tinytypehand://type/bad%2Ghex%2"),
+            Command::from_url("tappy://type/bad%2Ghex%2"),
             Some(Command::Type("bad%2Ghex%2".into()))
         );
         // Invalid UTF-8 bytes become replacement chars rather than panicking
@@ -730,55 +775,55 @@ mod tests {
         // Empty / invalid inputs
         assert_eq!(Command::from_url(""), None);
         assert_eq!(Command::from_url("https://example.com"), None);
-        assert_eq!(Command::from_url("tinytypehand://type/"), None);
-        assert_eq!(Command::from_url("tinytypehand://style/"), None);
-        assert_eq!(Command::from_url("tinytypehand://style/%20%20"), None);
-        assert_eq!(Command::from_url("tinytypehand://unknown"), None);
+        assert_eq!(Command::from_url("tappy://type/"), None);
+        assert_eq!(Command::from_url("tappy://style/"), None);
+        assert_eq!(Command::from_url("tappy://style/%20%20"), None);
+        assert_eq!(Command::from_url("tappy://unknown"), None);
     }
 
     #[test]
     fn parse_presentation_urls_and_wire_roundtrip() {
         let cases = [
-            ("tinytypehand://hold", Command::Hold(None)),
-            ("tinytypehand://hold/on", Command::Hold(Some(true))),
-            ("tinytypehand://hold/off", Command::Hold(Some(false))),
-            ("tinytypehand://hold/toggle", Command::Hold(None)),
-            ("tinytypehand://spotlight", Command::Spotlight(None)),
-            ("tinytypehand://spotlight/on", Command::Spotlight(Some(true))),
+            ("tappy://hold", Command::Hold(None)),
+            ("tappy://hold/on", Command::Hold(Some(true))),
+            ("tappy://hold/off", Command::Hold(Some(false))),
+            ("tappy://hold/toggle", Command::Hold(None)),
+            ("tappy://spotlight", Command::Spotlight(None)),
+            ("tappy://spotlight/on", Command::Spotlight(Some(true))),
             (
-                "tinytypehand://spotlight/off",
+                "tappy://spotlight/off",
                 Command::Spotlight(Some(false)),
             ),
-            ("tinytypehand://eraser", Command::Eraser(None)),
-            ("tinytypehand://eraser/on", Command::Eraser(Some(true))),
-            ("tinytypehand://eraser/off", Command::Eraser(Some(false))),
-            ("tinytypehand://click-through", Command::ClickThrough(None)),
+            ("tappy://eraser", Command::Eraser(None)),
+            ("tappy://eraser/on", Command::Eraser(Some(true))),
+            ("tappy://eraser/off", Command::Eraser(Some(false))),
+            ("tappy://click-through", Command::ClickThrough(None)),
             (
-                "tinytypehand://click-through/on",
+                "tappy://click-through/on",
                 Command::ClickThrough(Some(true)),
             ),
             (
-                "tinytypehand://click-through/off",
+                "tappy://click-through/off",
                 Command::ClickThrough(Some(false)),
             ),
             (
-                "tinytypehand://click-through/toggle",
+                "tappy://click-through/toggle",
                 Command::ClickThrough(None),
             ),
-            ("tinytypehand://interact/on", Command::ClickThrough(Some(true))),
-            ("tinytypehand://undo", Command::Undo),
-            ("tinytypehand://redo", Command::Redo),
-            ("tinytypehand://save-board", Command::SaveBoard(None)),
+            ("tappy://interact/on", Command::ClickThrough(Some(true))),
+            ("tappy://undo", Command::Undo),
+            ("tappy://redo", Command::Redo),
+            ("tappy://save-board", Command::SaveBoard(None)),
             (
-                "tinytypehand://save-board/Slide%201",
+                "tappy://save-board/Slide%201",
                 Command::SaveBoard(Some("Slide 1".into())),
             ),
             (
-                "tinytypehand://load-board/Architecture%20Diagram",
+                "tappy://load-board/Architecture%20Diagram",
                 Command::LoadBoard("Architecture Diagram".into()),
             ),
             (
-                "tinytypehand://delete-board/Old%20Board",
+                "tappy://delete-board/Old%20Board",
                 Command::DeleteBoard("Old Board".into()),
             ),
         ];
@@ -794,10 +839,10 @@ mod tests {
             );
         }
 
-        assert_eq!(Command::from_url("tinytypehand://load-board"), None);
-        assert_eq!(Command::from_url("tinytypehand://delete-board"), None);
-        assert_eq!(Command::from_url("tinytypehand://hold/maybe"), None);
-        assert_eq!(Command::from_url("tinytypehand://click-through/maybe"), None);
+        assert_eq!(Command::from_url("tappy://load-board"), None);
+        assert_eq!(Command::from_url("tappy://delete-board"), None);
+        assert_eq!(Command::from_url("tappy://hold/maybe"), None);
+        assert_eq!(Command::from_url("tappy://click-through/maybe"), None);
     }
 
     #[test]
@@ -846,15 +891,15 @@ mod tests {
         );
         assert_eq!(
             Command::ClickThrough(None).to_wire(),
-            "tinytypehand://click-through/toggle"
+            "tappy://click-through/toggle"
         );
         assert_eq!(
             Command::ClickThrough(Some(true)).to_wire(),
-            "tinytypehand://click-through/on"
+            "tappy://click-through/on"
         );
         assert_eq!(
             Command::ClickThrough(Some(false)).to_wire(),
-            "tinytypehand://click-through/off"
+            "tappy://click-through/off"
         );
     }
 
@@ -954,14 +999,14 @@ mod tests {
     fn legacy_command_ipc_and_malformed_queue_entries_are_handled_safely() {
         let dir = temp_ipc_dir("legacy");
         // Drop a legacy single-file command
-        fs::write(dir.join("command.ipc"), "tinytypehand://undo").unwrap();
+        fs::write(dir.join("command.ipc"), "tappy://undo").unwrap();
         // Drop a malformed file and a valid file into queue
         let q = dir.join("commands");
         fs::create_dir_all(&q).unwrap();
         fs::write(q.join("00000000000000000001-00000001-00000001.cmd"), "not a url").unwrap();
         fs::write(
             q.join("00000000000000000002-00000001-00000002.cmd"),
-            "tinytypehand://redo",
+            "tappy://redo",
         )
         .unwrap();
 
@@ -994,17 +1039,17 @@ mod tests {
     #[test]
     fn parse_spotlight_stage_and_export_commands() {
         let cases = [
-            ("tinytypehand://spotlight-shape/slit", Command::SpotlightShape(Some(SpotlightShape::Slit))),
-            ("tinytypehand://spotlight-shape/rect", Command::SpotlightShape(Some(SpotlightShape::Rect))),
-            ("tinytypehand://spotlight-shape/next", Command::SpotlightShape(None)),
-            ("tinytypehand://spotlight-pin/on", Command::SpotlightPin(Some(true))),
-            ("tinytypehand://spotlight-pin/toggle", Command::SpotlightPin(None)),
-            ("tinytypehand://add-stop/Intro%20Slide", Command::AddStop(Some("Intro Slide".into()))),
-            ("tinytypehand://add-stop", Command::AddStop(None)),
-            ("tinytypehand://next-stop", Command::NextStop),
-            ("tinytypehand://prev-stop", Command::PrevStop),
-            ("tinytypehand://clear-stops", Command::ClearStops),
-            ("tinytypehand://export-png", Command::ExportPng(None)),
+            ("tappy://spotlight-shape/slit", Command::SpotlightShape(Some(SpotlightShape::Slit))),
+            ("tappy://spotlight-shape/rect", Command::SpotlightShape(Some(SpotlightShape::Rect))),
+            ("tappy://spotlight-shape/next", Command::SpotlightShape(None)),
+            ("tappy://spotlight-pin/on", Command::SpotlightPin(Some(true))),
+            ("tappy://spotlight-pin/toggle", Command::SpotlightPin(None)),
+            ("tappy://add-stop/Intro%20Slide", Command::AddStop(Some("Intro Slide".into()))),
+            ("tappy://add-stop", Command::AddStop(None)),
+            ("tappy://next-stop", Command::NextStop),
+            ("tappy://prev-stop", Command::PrevStop),
+            ("tappy://clear-stops", Command::ClearStops),
+            ("tappy://export-png", Command::ExportPng(None)),
         ];
         for (url, expected) in cases {
             assert_eq!(Command::from_url(url), Some(expected.clone()), "url: {url}");
@@ -1043,7 +1088,7 @@ mod tests {
         fs::create_dir_all(q.join("00000000000000000001.cmd")).unwrap();
         fs::write(
             q.join("00000000000000000002-00000001-00000001.cmd"),
-            "tinytypehand://toggle",
+            "tappy://toggle",
         )
         .unwrap();
         assert_eq!(Automation::poll_command_in_dir(&dir), Some(Command::Toggle));
@@ -1081,10 +1126,10 @@ mod tests {
         let tmp_leftover = q.join(".00001.tmp");
         let stale_cmd = q.join("00000000000000000001-00000001-00000001.cmd");
 
-        fs::write(&root_leftover, "tinytypehand://toggle").unwrap();
-        fs::write(&queue_leftover, "tinytypehand://clear").unwrap();
+        fs::write(&root_leftover, "tappy://toggle").unwrap();
+        fs::write(&queue_leftover, "tappy://clear").unwrap();
         fs::write(&tmp_leftover, "partial").unwrap();
-        fs::write(&stale_cmd, "tinytypehand://toggle").unwrap();
+        fs::write(&stale_cmd, "tappy://toggle").unwrap();
 
         // Wait a tiny tick so the files are strictly older than `Duration::from_millis(1)`.
         std::thread::sleep(Duration::from_millis(15));
@@ -1104,6 +1149,31 @@ mod tests {
         assert!(!tmp_leftover.exists(), "stale .tmp should be swept");
         assert!(!stale_cmd.exists(), "stale .cmd should be evicted and removed");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_stat_detects_linux_zombies_and_dead_processes_even_with_parens_in_comm() {
+        assert!(proc_stat_indicates_dead("1234 (tappy) Z 1 1234 1234 0 -1"));
+        assert!(proc_stat_indicates_dead("1234 (tappy (wayland) v1) Z 1 0"));
+        assert!(proc_stat_indicates_dead("999 (dead proc) X 1 0"));
+        assert!(proc_stat_indicates_dead("999 (dead proc) x 1 0"));
+        assert!(!proc_stat_indicates_dead("1234 (tappy) S 1 1234 1234 0 -1"));
+        assert!(!proc_stat_indicates_dead("1234 (tappy (Z)) R 1 1234 1234 0 -1"));
+        assert!(!proc_stat_indicates_dead(""));
+        assert!(!proc_stat_indicates_dead("malformed without parens"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_reader_rejects_symlinks() {
+        let dir = temp_ipc_dir("symlink");
+        let real = dir.join("real.txt");
+        let link = dir.join("state.json");
+        fs::write(&real, r#"{"pid": 1, "active": true}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(read_bounded_ipc_file(&link).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

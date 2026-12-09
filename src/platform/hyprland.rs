@@ -6,15 +6,21 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::{Once, OnceLock};
-#[cfg(unix)]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 const MAX_HYPR_RESPONSE_BYTES: u64 = 256 * 1024;
+const MONITOR_CACHE_TTL: Duration = Duration::from_millis(500);
+const RESERVED_CHECK_CACHE_TTL: Duration = Duration::from_secs(1);
+const RELOAD_REINSTALL_COOLDOWN: Duration = Duration::from_secs(2);
 
-static RUNTIME_RULES_INSTALLED: Once = Once::new();
+static RUNTIME_RULES_INSTALLED: AtomicBool = AtomicBool::new(false);
+static RULES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_RELOAD_REINSTALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static RULE_SYNTAX: OnceLock<RuleSyntax> = OnceLock::new();
+static MONITOR_CACHE: OnceLock<Mutex<Option<(Instant, Vec<CachedMonitor>)>>> = OnceLock::new();
 
 pub fn is_hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
@@ -117,9 +123,9 @@ impl RuleSyntax {
     }
 }
 
-const OVERLAY_CLASS: &str = "tinytypehand-overlay";
-const TOOLBAR_CLASS: &str = "tinytypehand-toolbar";
-const SETTINGS_CLASS: &str = "tinytypehand-settings";
+const OVERLAY_CLASS: &str = "tappy-overlay";
+const TOOLBAR_CLASS: &str = "tappy-toolbar";
+const SETTINGS_CLASS: &str = "tappy-settings";
 
 /// Lua `hl.window_rule` fields per class, as `(field, lua literal)` pairs.
 fn lua_rule_fields(class: &str) -> &'static [(&'static str, &'static str)] {
@@ -176,7 +182,7 @@ fn lua_window_rule_command(class: &str) -> String {
 
 /// Builds the Hyprland IPC commands that override tiling, borders,
 /// titlebars/decorations, shadows, blur, animations, and initial focus for
-/// TinyTypeHand's windows — without requiring manual `hyprland.conf` edits.
+/// Tappy's windows — without requiring manual `hyprland.conf` edits.
 ///
 /// Lua-config Hyprland gets one `eval hl.window_rule({...})` per window class;
 /// hyprlang versions get one `keyword` command per effect.
@@ -206,7 +212,7 @@ pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
 
     if v053_or_newer {
         push_rules(
-            "tinytypehand-overlay",
+            "tappy-overlay",
             &[
                 "float on",
                 "pin on",
@@ -224,7 +230,7 @@ pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
             ],
         );
         push_rules(
-            "tinytypehand-toolbar",
+            "tappy-toolbar",
             &[
                 "float on",
                 "pin on",
@@ -240,12 +246,12 @@ pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
             ],
         );
         push_rules(
-            "tinytypehand-settings",
+            "tappy-settings",
             &["float on", "center on", "size 820 580"],
         );
     } else {
         push_rules(
-            "tinytypehand-overlay",
+            "tappy-overlay",
             &[
                 "float",
                 "pin",
@@ -263,7 +269,7 @@ pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
             ],
         );
         push_rules(
-            "tinytypehand-toolbar",
+            "tappy-toolbar",
             &[
                 "float",
                 "pin",
@@ -278,7 +284,7 @@ pub fn runtime_window_rule_commands(syntax: RuleSyntax) -> Vec<String> {
                 "opacity 1.0 override 1.0 override",
             ],
         );
-        push_rules("tinytypehand-settings", &["float", "center", "size 820 580"]);
+        push_rules("tappy-settings", &["float", "center", "size 820 580"]);
     }
 
     cmds
@@ -308,7 +314,7 @@ fn detect_rule_syntax() -> RuleSyntax {
         }
     }
     // Fallback probe if `j/version` was unavailable: test a benign v0.53 rule.
-    if request("keyword windowrule float on, match:class ^(tinytypehand-overlay)$")
+    if request("keyword windowrule float on, match:class ^(tappy-overlay)$")
         .is_some_and(|r| is_ok(&r))
     {
         RuleSyntax::WindowRule
@@ -317,34 +323,95 @@ fn detect_rule_syntax() -> RuleSyntax {
     }
 }
 
-/// Injects runtime window rules into the active Hyprland instance before TinyTypeHand
+fn apply_runtime_window_rules(syntax: RuleSyntax) -> usize {
+    let cmds = runtime_window_rule_commands(syntax);
+    let mut applied = 0usize;
+    for cmd in &cmds {
+        match request(cmd) {
+            Some(resp) if is_ok(&resp) => {
+                applied += 1;
+            }
+            Some(resp) => {
+                log::warn!("Hyprland rule '{cmd}' returned: {}", resp.trim());
+            }
+            None => {}
+        }
+    }
+    log::info!(
+        "Applied {applied}/{} Hyprland runtime window rules (syntax={})",
+        cmds.len(),
+        syntax.label()
+    );
+    applied
+}
+
+/// Injects runtime window rules into the active Hyprland instance before Tappy
 /// maps its overlay, toolbar, and settings windows so they float borderless and
-/// un-tiled even when `hypr/tinytypehand.conf` has not been sourced in `hyprland.conf`.
+/// un-tiled even when `hypr/tappy.conf` / `hypr/tappy.lua` has not been loaded.
 pub fn install_runtime_window_rules() {
     if !is_hyprland() {
         return;
     }
-    RUNTIME_RULES_INSTALLED.call_once(|| {
-        let syntax = rule_syntax();
-        let cmds = runtime_window_rule_commands(syntax);
-        let mut applied = 0usize;
-        for cmd in &cmds {
-            match request(cmd) {
-                Some(resp) if is_ok(&resp) => {
-                    applied += 1;
-                }
-                Some(resp) => {
-                    log::warn!("Hyprland rule '{cmd}' returned: {}", resp.trim());
-                }
-                None => {}
-            }
-        }
-        log::info!(
-            "Applied {applied}/{} Hyprland runtime window rules (syntax={})",
-            cmds.len(),
-            syntax.label()
-        );
-    });
+    let _guard = RULES_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if RUNTIME_RULES_INSTALLED.load(Ordering::SeqCst) {
+        return;
+    }
+    let syntax = rule_syntax();
+    if apply_runtime_window_rules(syntax) > 0 {
+        RUNTIME_RULES_INSTALLED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Ensures runtime window rules are active before mapping windows (e.g. on `activate()` or
+/// `open_settings()`), surviving `hyprctl reload`:
+/// - On Lua-config Hyprland, rules are named (`name = "tappy-*"`) and idempotent,
+///   so re-applying the 3 rules cleanly restores them if `hyprctl reload` wiped them.
+/// - On hyprlang builds, anonymous `keyword` rules are only injected once at startup to
+///   avoid unbounded duplicates (and are re-injected on demand by
+///   `reinstall_runtime_window_rules_after_reload` if a window maps tiled).
+pub fn ensure_runtime_window_rules() {
+    invalidate_monitor_cache();
+    if !is_hyprland() {
+        return;
+    }
+    let _guard = RULES_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let syntax = rule_syntax();
+    if (syntax == RuleSyntax::Lua || !RUNTIME_RULES_INSTALLED.load(Ordering::SeqCst))
+        && apply_runtime_window_rules(syntax) > 0
+    {
+        RUNTIME_RULES_INSTALLED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Re-applies runtime window rules after detecting that Hyprland tiled a Tappy
+/// window (which indicates `hyprctl reload` cleared runtime rules), rate-limited so
+/// placement retries never spam duplicate rules.
+pub fn reinstall_runtime_window_rules_after_reload() {
+    if !is_hyprland() {
+        return;
+    }
+    let _guard = RULES_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let slot = LAST_RELOAD_REINSTALL.get_or_init(|| Mutex::new(None));
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.saturating_duration_since(t) < RELOAD_REINSTALL_COOLDOWN) {
+        return;
+    }
+    *last = Some(now);
+    let syntax = rule_syntax();
+    log::info!("Re-applying Hyprland runtime window rules after detected config reload");
+    if apply_runtime_window_rules(syntax) > 0 {
+        RUNTIME_RULES_INSTALLED.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +447,16 @@ struct HyprMonitor {
     focused: bool,
     #[serde(default)]
     disabled: bool,
+    /// `[left, top, right, bottom]` logical pixels reserved by Waybar / layer-shell bars.
+    #[serde(default)]
+    reserved: [f64; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CachedMonitor {
+    screen: ScreenInfo,
+    work_area: Rect,
+    focused: bool,
 }
 
 fn default_scale() -> f64 {
@@ -419,30 +496,139 @@ impl HyprMonitor {
             scale_factor: scale,
         }
     }
+
+    fn work_area(&self) -> Rect {
+        let frame = self.to_screen_info().frame;
+        let [left, top, right, bottom] = self.reserved;
+        let l = if left.is_finite() && left > 0.0 { left } else { 0.0 };
+        let t = if top.is_finite() && top > 0.0 { top } else { 0.0 };
+        let r = if right.is_finite() && right > 0.0 { right } else { 0.0 };
+        let b = if bottom.is_finite() && bottom > 0.0 { bottom } else { 0.0 };
+        let w = (frame.width - l - r).max(1.0);
+        let h = (frame.height - t - b).max(1.0);
+        let x = (frame.x + l).min(frame.x + frame.width - w);
+        let y = (frame.y + t).min(frame.y + frame.height - h);
+        Rect::new(x, y, w, h)
+    }
+
+    fn to_cached(&self) -> CachedMonitor {
+        CachedMonitor {
+            screen: self.to_screen_info(),
+            work_area: self.work_area(),
+            focused: self.focused,
+        }
+    }
+}
+
+fn parse_cached_monitors(raw: &str) -> Option<Vec<CachedMonitor>> {
+    let monitors: Vec<HyprMonitor> = serde_json::from_str(raw.trim()).ok()?;
+    let active: Vec<CachedMonitor> = monitors
+        .iter()
+        .filter(|m| m.is_valid())
+        .map(HyprMonitor::to_cached)
+        .collect();
+    if active.is_empty() {
+        None
+    } else {
+        Some(active)
+    }
+}
+
+fn select_cached_for_cursor(monitors: &[CachedMonitor], cx: f64, cy: f64) -> Option<CachedMonitor> {
+    if let Some(m) = monitors.iter().find(|m| m.screen.frame.contains(cx, cy)) {
+        return Some(*m);
+    }
+    monitors
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| monitors.first())
+        .copied()
+}
+
+fn select_cached_for_screen(monitors: &[CachedMonitor], screen: ScreenInfo) -> Option<CachedMonitor> {
+    if let Some(m) = monitors.iter().find(|m| {
+        let f = m.screen.frame;
+        (f.x - screen.frame.x).abs() <= 2.0
+            && (f.y - screen.frame.y).abs() <= 2.0
+            && (f.width - screen.frame.width).abs() <= 2.0
+            && (f.height - screen.frame.height).abs() <= 2.0
+    }) {
+        return Some(*m);
+    }
+    let cx = screen.frame.x + screen.frame.width * 0.5;
+    let cy = screen.frame.y + screen.frame.height * 0.5;
+    monitors
+        .iter()
+        .find(|m| m.screen.frame.contains(cx, cy))
+        .copied()
+}
+
+pub fn invalidate_monitor_cache() {
+    if let Some(slot) = MONITOR_CACHE.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn cached_monitors(max_age: Duration) -> Option<Vec<CachedMonitor>> {
+    let slot = MONITOR_CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, ref list)) = *guard {
+            if now.saturating_duration_since(fetched_at) < max_age {
+                return Some(list.clone());
+            }
+        }
+    }
+    let raw = request("j/monitors")?;
+    let parsed = parse_cached_monitors(&raw)?;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), parsed.clone()));
+    Some(parsed)
 }
 
 pub fn parse_active_screen(raw: &str, cx: f64, cy: f64) -> Option<ScreenInfo> {
-    let monitors: Vec<HyprMonitor> = serde_json::from_str(raw.trim()).ok()?;
-    let active: Vec<&HyprMonitor> = monitors.iter().filter(|m| m.is_valid()).collect();
-    if active.is_empty() {
-        return None;
-    }
-    if let Some(m) = active
+    let monitors = parse_cached_monitors(raw)?;
+    select_cached_for_cursor(&monitors, cx, cy).map(|m| m.screen)
+}
+
+/// Parses `j/monitors` JSON and returns the logical work area (excluding `reserved`
+/// Waybar/panel insets) for the monitor matching `screen`.
+pub fn parse_work_area(raw: &str, screen: ScreenInfo) -> Option<Rect> {
+    let monitors = parse_cached_monitors(raw)?;
+    select_cached_for_screen(&monitors, screen).map(|m| m.work_area)
+}
+
+/// Returns `true` when `(x, y)` lies inside a monitor's `reserved` bar region (e.g. Waybar)
+/// rather than its usable work area.
+pub fn parse_is_in_reserved_area(raw: &str, x: f64, y: f64) -> bool {
+    let Some(monitors) = parse_cached_monitors(raw) else {
+        return false;
+    };
+    monitors
         .iter()
-        .find(|m| m.to_screen_info().frame.contains(cx, cy))
-    {
-        return Some(m.to_screen_info());
-    }
-    active
-        .iter()
-        .find(|m| m.focused)
-        .or_else(|| active.first())
-        .map(|m| m.to_screen_info())
+        .any(|m| m.screen.frame.contains(x, y) && !m.work_area.contains(x, y))
 }
 
 pub fn active_screen_for_cursor(cx: f64, cy: f64) -> Option<ScreenInfo> {
     let raw = request("j/monitors")?;
-    parse_active_screen(&raw, cx, cy)
+    let monitors = parse_cached_monitors(&raw)?;
+    let slot = MONITOR_CACHE.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), monitors.clone()));
+    select_cached_for_cursor(&monitors, cx, cy).map(|m| m.screen)
+}
+
+pub fn work_area_for_screen(screen: ScreenInfo) -> Option<Rect> {
+    let monitors = cached_monitors(MONITOR_CACHE_TTL)?;
+    select_cached_for_screen(&monitors, screen).map(|m| m.work_area)
+}
+
+pub fn is_in_reserved_area(x: f64, y: f64) -> bool {
+    let Some(monitors) = cached_monitors(RESERVED_CHECK_CACHE_TTL) else {
+        return false;
+    };
+    monitors
+        .iter()
+        .any(|m| m.screen.frame.contains(x, y) && !m.work_area.contains(x, y))
 }
 
 fn window_selector(class: &str) -> String {
@@ -536,12 +722,53 @@ struct HyprClient {
     #[serde(default)]
     class: String,
     #[serde(default)]
-    at: [i32; 2],
+    at: [f64; 2],
+    #[serde(default)]
+    size: [f64; 2],
+    #[serde(default)]
+    floating: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HyprWindowState {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub floating: Option<bool>,
+}
+
+impl HyprWindowState {
+    pub fn matches_origin(&self, rect: Rect) -> bool {
+        self.floating != Some(false)
+            && (self.x - rect.x).abs() <= 2.0
+            && (self.y - rect.y).abs() <= 2.0
+    }
+}
+
+pub fn parse_window_state(raw: &str, class: &str) -> Option<HyprWindowState> {
+    let clients: Vec<HyprClient> = serde_json::from_str(raw.trim()).ok()?;
+    clients.iter().find(|c| c.class == class).and_then(|c| {
+        if !c.at[0].is_finite() || !c.at[1].is_finite() {
+            return None;
+        }
+        Some(HyprWindowState {
+            x: c.at[0],
+            y: c.at[1],
+            width: if c.size[0].is_finite() { c.size[0] } else { 0.0 },
+            height: if c.size[1].is_finite() { c.size[1] } else { 0.0 },
+            floating: c.floating,
+        })
+    })
 }
 
 pub fn parse_window_origin(raw: &str, class: &str) -> Option<(i32, i32)> {
-    let clients: Vec<HyprClient> = serde_json::from_str(raw.trim()).ok()?;
-    clients.iter().find(|c| c.class == class).map(|c| (c.at[0], c.at[1]))
+    parse_window_state(raw, class).map(|s| (s.x.round() as i32, s.y.round() as i32))
+}
+
+/// Current Hyprland geometry and floating state of `class`, if mapped.
+pub fn window_state(class: &str) -> Option<HyprWindowState> {
+    parse_window_state(&request("j/clients")?, class)
 }
 
 /// Where Hyprland currently has the window of `class`, if it is mapped.
@@ -649,27 +876,27 @@ mod tests {
         let modern = runtime_window_rule_commands(RuleSyntax::WindowRule);
         assert!(modern
             .iter()
-            .any(|c| c == "keyword windowrule float on, match:class ^(tinytypehand-toolbar)$"));
+            .any(|c| c == "keyword windowrule float on, match:class ^(tappy-toolbar)$"));
         assert!(modern
             .iter()
-            .any(|c| c == "keyword windowrule decorate off, match:class ^(tinytypehand-toolbar)$"));
+            .any(|c| c == "keyword windowrule decorate off, match:class ^(tappy-toolbar)$"));
         assert!(modern
             .iter()
-            .any(|c| c == "keyword windowrule border_size 0, match:class ^(tinytypehand-overlay)$"));
+            .any(|c| c == "keyword windowrule border_size 0, match:class ^(tappy-overlay)$"));
         assert!(modern
             .iter()
-            .any(|c| c == "keyword windowrule float on, match:class ^(tinytypehand-settings)$"));
+            .any(|c| c == "keyword windowrule float on, match:class ^(tappy-settings)$"));
 
         let legacy = runtime_window_rule_commands(RuleSyntax::WindowRuleV2);
         assert!(legacy
             .iter()
-            .any(|c| c == "keyword windowrulev2 float, class:^(tinytypehand-toolbar)$"));
+            .any(|c| c == "keyword windowrulev2 float, class:^(tappy-toolbar)$"));
         assert!(legacy
             .iter()
-            .any(|c| c == "keyword windowrulev2 noborder, class:^(tinytypehand-overlay)$"));
+            .any(|c| c == "keyword windowrulev2 noborder, class:^(tappy-overlay)$"));
         assert!(legacy
             .iter()
-            .any(|c| c == "keyword windowrulev2 decorate 0, class:^(tinytypehand-toolbar)$"));
+            .any(|c| c == "keyword windowrulev2 decorate 0, class:^(tappy-toolbar)$"));
     }
 
     #[test]
@@ -681,9 +908,9 @@ mod tests {
 
         let toolbar = lua
             .iter()
-            .find(|c| c.contains("class = \"^(tinytypehand-toolbar)$\""))
+            .find(|c| c.contains("class = \"^(tappy-toolbar)$\""))
             .expect("toolbar rule");
-        assert!(toolbar.contains("name = \"tinytypehand-toolbar\""));
+        assert!(toolbar.contains("name = \"tappy-toolbar\""));
         assert!(toolbar.contains("float = true"));
         assert!(toolbar.contains("decorate = false"));
         assert!(toolbar.contains("no_initial_focus = true"));
@@ -691,7 +918,7 @@ mod tests {
 
         let overlay = lua
             .iter()
-            .find(|c| c.contains("class = \"^(tinytypehand-overlay)$\""))
+            .find(|c| c.contains("class = \"^(tappy-overlay)$\""))
             .expect("overlay rule");
         assert!(overlay.contains("border_size = 0"));
         assert!(overlay.contains("size = \"100% 100%\""));
@@ -699,7 +926,7 @@ mod tests {
 
         let settings = lua
             .iter()
-            .find(|c| c.contains("class = \"^(tinytypehand-settings)$\""))
+            .find(|c| c.contains("class = \"^(tappy-settings)$\""))
             .expect("settings rule");
         assert!(settings.contains("center = true"));
         assert!(settings.contains("size = \"820 580\""));
@@ -707,35 +934,35 @@ mod tests {
 
     #[test]
     fn window_placement_uses_lua_dispatchers_on_lua_config_hyprland() {
-        let lua = place_window_commands(RuleSyntax::Lua, "tinytypehand-toolbar", 2919, 944, Some((818, 58)));
+        let lua = place_window_commands(RuleSyntax::Lua, "tappy-toolbar", 2919, 944, Some((818, 58)));
         assert_eq!(
             lua,
             vec![
-                r#"dispatch hl.dsp.window.float({ action = "on", window = "class:^(tinytypehand-toolbar)$" })"#,
-                r#"dispatch hl.dsp.window.resize({ x = 818, y = 58, window = "class:^(tinytypehand-toolbar)$" })"#,
-                r#"dispatch hl.dsp.window.move({ x = 2919, y = 944, window = "class:^(tinytypehand-toolbar)$" })"#,
+                r#"dispatch hl.dsp.window.float({ action = "on", window = "class:^(tappy-toolbar)$" })"#,
+                r#"dispatch hl.dsp.window.resize({ x = 818, y = 58, window = "class:^(tappy-toolbar)$" })"#,
+                r#"dispatch hl.dsp.window.move({ x = 2919, y = 944, window = "class:^(tappy-toolbar)$" })"#,
             ]
         );
         assert_eq!(
-            raise_window_command(RuleSyntax::Lua, "tinytypehand-toolbar"),
-            r#"dispatch hl.dsp.window.alter_zorder({ mode = "top", window = "class:^(tinytypehand-toolbar)$" })"#
+            raise_window_command(RuleSyntax::Lua, "tappy-toolbar"),
+            r#"dispatch hl.dsp.window.alter_zorder({ mode = "top", window = "class:^(tappy-toolbar)$" })"#
         );
         assert_eq!(
-            focus_window_command(RuleSyntax::Lua, "tinytypehand-toolbar"),
-            r#"dispatch hl.dsp.focus({ window = "class:^(tinytypehand-toolbar)$" })"#
+            focus_window_command(RuleSyntax::Lua, "tappy-toolbar"),
+            r#"dispatch hl.dsp.focus({ window = "class:^(tappy-toolbar)$" })"#
         );
 
-        let legacy = place_window_commands(RuleSyntax::WindowRule, "tinytypehand-overlay", 0, 0, None);
+        let legacy = place_window_commands(RuleSyntax::WindowRule, "tappy-overlay", 0, 0, None);
         assert_eq!(
             legacy,
             vec![
-                "dispatch setfloating class:^(tinytypehand-overlay)$",
-                "dispatch movewindowpixel exact 0 0,class:^(tinytypehand-overlay)$",
+                "dispatch setfloating class:^(tappy-overlay)$",
+                "dispatch movewindowpixel exact 0 0,class:^(tappy-overlay)$",
             ]
         );
         assert_eq!(
-            raise_window_command(RuleSyntax::WindowRuleV2, "tinytypehand-toolbar"),
-            "dispatch alterzorder top,class:^(tinytypehand-toolbar)$"
+            raise_window_command(RuleSyntax::WindowRuleV2, "tappy-toolbar"),
+            "dispatch alterzorder top,class:^(tappy-toolbar)$"
         );
     }
 
@@ -743,10 +970,75 @@ mod tests {
     fn parse_window_origin_finds_class() {
         let json = r#"[
             {"class": "Alacritty", "at": [10, 20]},
-            {"class": "tinytypehand-toolbar", "at": [2919, 1358], "size": [818, 58]}
+            {"class": "tappy-toolbar", "at": [2919, 1358], "size": [818, 58]}
         ]"#;
-        assert_eq!(parse_window_origin(json, "tinytypehand-toolbar"), Some((2919, 1358)));
-        assert_eq!(parse_window_origin(json, "tinytypehand-overlay"), None);
-        assert_eq!(parse_window_origin("not json", "tinytypehand-toolbar"), None);
+        assert_eq!(parse_window_origin(json, "tappy-toolbar"), Some((2919, 1358)));
+        assert_eq!(parse_window_origin(json, "tappy-overlay"), None);
+        assert_eq!(parse_window_origin("not json", "tappy-toolbar"), None);
+    }
+
+    #[test]
+    fn parse_window_state_handles_fractional_coords_and_floating_flag() {
+        let json = r#"[
+            {"class": "tappy-overlay", "at": [2560.4, 480.2], "size": [1920, 1080], "floating": true},
+            {"class": "tappy-toolbar", "at": [2919, 1358], "size": [818, 58], "floating": false}
+        ]"#;
+        let overlay = parse_window_state(json, "tappy-overlay").unwrap();
+        assert_eq!(overlay.floating, Some(true));
+        assert!(overlay.matches_origin(Rect::new(2560.0, 480.0, 1920.0, 1080.0)));
+        assert!(!overlay.matches_origin(Rect::new(0.0, 0.0, 1920.0, 1080.0)));
+
+        // Tiled window (`floating: false`) never counts as placed even if coordinates happen to match.
+        let toolbar = parse_window_state(json, "tappy-toolbar").unwrap();
+        assert_eq!(toolbar.floating, Some(false));
+        assert!(!toolbar.matches_origin(Rect::new(2919.0, 1358.0, 818.0, 58.0)));
+    }
+
+    #[test]
+    fn parse_work_area_and_reserved_bar_detection_exclude_waybar_insets() {
+        let json = r#"[
+            {
+                "x": 0, "y": 0, "width": 3840, "height": 2160,
+                "scale": 1.5, "transform": 0, "focused": true,
+                "reserved": [0, 32, 0, 0]
+            },
+            {
+                "x": 2560, "y": 480, "width": 1920, "height": 1080,
+                "scale": 1.0, "transform": 0, "focused": false,
+                "reserved": [48, 28, 12, 36]
+            }
+        ]"#;
+
+        // Primary 4K@1.5x -> logical 2560x1440 with 32px top Waybar
+        let s1 = parse_active_screen(json, 500.0, 500.0).unwrap();
+        assert_eq!(s1.frame, Rect::new(0.0, 0.0, 2560.0, 1440.0));
+        assert_eq!(
+            parse_work_area(json, s1),
+            Some(Rect::new(0.0, 32.0, 2560.0, 1408.0))
+        );
+        // Inside top Waybar strip -> reserved
+        assert!(parse_is_in_reserved_area(json, 100.0, 15.0));
+        // Below top Waybar -> normal workspace
+        assert!(!parse_is_in_reserved_area(json, 100.0, 40.0));
+
+        // Secondary offset monitor at (2560, 480) with all four edges reserved
+        let s2 = parse_active_screen(json, 3000.0, 900.0).unwrap();
+        assert_eq!(s2.frame, Rect::new(2560.0, 480.0, 1920.0, 1080.0));
+        assert_eq!(
+            parse_work_area(json, s2),
+            Some(Rect::new(2608.0, 508.0, 1860.0, 1016.0))
+        );
+        assert!(parse_is_in_reserved_area(json, 2580.0, 900.0)); // left dock
+        assert!(parse_is_in_reserved_area(json, 3000.0, 1550.0)); // bottom bar
+        assert!(!parse_is_in_reserved_area(json, 3000.0, 900.0)); // interior
+        assert!(!parse_is_in_reserved_area(json, -50.0, -50.0)); // outside all monitors
+
+        // Absurdly large reserved values clamp cleanly to >= 1x1 inside frame
+        let clamped_json =
+            r#"[{"x": 0, "y": 0, "width": 800, "height": 600, "reserved": [500, 400, 500, 400]}]"#;
+        let s3 = parse_active_screen(clamped_json, 10.0, 10.0).unwrap();
+        let w3 = parse_work_area(clamped_json, s3).unwrap();
+        assert!(w3.width >= 1.0 && w3.height >= 1.0);
+        assert!(w3.x + w3.width <= 800.0 && w3.y + w3.height <= 600.0);
     }
 }

@@ -286,7 +286,7 @@ pub fn configure_context(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// Applies the dark-glass TinyTypeHand design language to the transparent
+/// Applies the dark-glass Tappy design language to the transparent
 /// floating toolbar's `egui::Context` (tooltips, floating scrollbars, inputs,
 /// selection, and focus contrast) without overwriting transparent panel fills.
 pub fn configure_toolbar_context(ctx: &egui::Context) {
