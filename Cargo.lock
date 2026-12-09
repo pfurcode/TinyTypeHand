@@ -3808,6 +3808,7 @@ dependencies = [
  "egui-winit",
  "env_logger",
  "global-hotkey",
+ "gtk",
  "image",
  "log",
  "objc2 0.6.5",

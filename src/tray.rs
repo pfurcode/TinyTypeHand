@@ -102,8 +102,32 @@ pub struct TrayController {
     last_state: RefCell<TrayAppliedState>,
 }
 
+#[cfg(target_os = "linux")]
+fn ensure_gtk_initialized() -> Result<(), String> {
+    if gtk::is_initialized() {
+        return Ok(());
+    }
+    gtk::init().map_err(|e| format!("GTK init failed: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn pump_gtk_events(max_iters: usize) {
+    if !gtk::is_initialized() {
+        return;
+    }
+    for _ in 0..max_iters {
+        if !gtk::events_pending() {
+            break;
+        }
+        gtk::main_iteration_do(false);
+    }
+}
+
 impl TrayController {
     pub fn new(prefs: &Preferences) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        ensure_gtk_initialized()?;
+
         let icon_off = match load_tray_icon_for_state(false) {
             Some(icon) => icon,
             None => fallback_icon(false)?,
@@ -186,6 +210,9 @@ impl TrayController {
             .with_icon_as_template(cfg!(target_os = "macos"))
             .build()
             .map_err(|e| format!("tray build failed: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        pump_gtk_events(16);
 
         Ok(Self {
             tray,
@@ -280,9 +307,15 @@ impl TrayController {
             last.click_through = prev_click_through;
             last.double_shift_click_through = prev_double_shift;
         }
+
+        #[cfg(target_os = "linux")]
+        pump_gtk_events(16);
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
+        #[cfg(target_os = "linux")]
+        pump_gtk_events(32);
+
         let mut out = Vec::new();
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {

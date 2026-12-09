@@ -1527,7 +1527,17 @@ impl TinyTypeHandApp {
         #[cfg(target_os = "linux")]
         let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs.with_name("tinytypehand-toolbar", "tinytypehand-toolbar")
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attrs = WindowAttributesExtWayland::with_name(
+                attrs,
+                "tinytypehand-toolbar",
+                "tinytypehand-toolbar",
+            );
+            WindowAttributesExtX11::with_name(
+                attrs,
+                "tinytypehand-toolbar",
+                "tinytypehand-toolbar",
+            )
         };
 
         let Ok(win) = event_loop.create_window(attrs) else {
@@ -1609,7 +1619,17 @@ impl TinyTypeHandApp {
         #[cfg(target_os = "linux")]
         let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs.with_name("tinytypehand-settings", "tinytypehand-settings")
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attrs = WindowAttributesExtWayland::with_name(
+                attrs,
+                "tinytypehand-settings",
+                "tinytypehand-settings",
+            );
+            WindowAttributesExtX11::with_name(
+                attrs,
+                "tinytypehand-settings",
+                "tinytypehand-settings",
+            )
         };
         if let Ok(win) = event_loop.create_window(attrs) {
             if let Ok(egui_win) = EguiWindow::new(gpu, Arc::new(win), false) {
