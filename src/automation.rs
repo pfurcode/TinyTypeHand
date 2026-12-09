@@ -1,5 +1,6 @@
 use crate::pointer_style::StyleDescriptor;
-use crate::preferences::Preferences;
+use crate::preferences::{write_file_atomic, Preferences};
+use crate::spotlight::SpotlightShape;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,15 @@ pub enum Command {
     SoundToggle,
     Hold(Option<bool>),
     Spotlight(Option<bool>),
+    SpotlightShape(Option<SpotlightShape>),
+    SpotlightPin(Option<bool>),
+    AddStop(Option<String>),
+    NextStop,
+    PrevStop,
+    ClearStops,
+    ExportPng(Option<String>),
     Eraser(Option<bool>),
+    ClickThrough(Option<bool>),
     Undo,
     Redo,
     SaveBoard(Option<String>),
@@ -68,7 +77,13 @@ impl Command {
         let cmd = parts.next()?.trim().to_lowercase();
         let arg_raw = parts
             .next()
-            .map(|s| s.trim_matches('/'))
+            .map(|s| {
+                if matches!(cmd.as_str(), "export-png" | "export_png" | "exportpng") {
+                    s.strip_suffix('/').unwrap_or(s)
+                } else {
+                    s.trim_matches('/')
+                }
+            })
             .filter(|s| !s.is_empty());
         let decoded_arg = arg_raw.map(percent_decode);
         Self::from_parts(&cmd, decoded_arg.as_deref())
@@ -90,7 +105,8 @@ impl Command {
         }
         if matches!(
             cmd.as_str(),
-            "save-board"
+            "style"
+                | "save-board"
                 | "save_board"
                 | "saveboard"
                 | "load-board"
@@ -99,6 +115,12 @@ impl Command {
                 | "delete-board"
                 | "delete_board"
                 | "deleteboard"
+                | "add-stop"
+                | "add_stop"
+                | "addstop"
+                | "export-png"
+                | "export_png"
+                | "exportpng"
         ) {
             let joined = args[1..].join(" ");
             let arg = if joined.trim().is_empty() {
@@ -141,7 +163,36 @@ impl Command {
             },
             "hold" => Self::parse_toggle_arg(arg).map(Self::Hold),
             "spotlight" => Self::parse_toggle_arg(arg).map(Self::Spotlight),
+            "spotlight-shape" | "spotlight_shape" | "spotlightshape" => match arg {
+                None => Some(Self::SpotlightShape(None)),
+                Some(s) if s.trim().eq_ignore_ascii_case("next") => Some(Self::SpotlightShape(None)),
+                Some(s) => SpotlightShape::from_str_loose(s).map(|sh| Self::SpotlightShape(Some(sh))),
+            },
+            "spotlight-pin" | "spotlight_pin" | "spotlightpin" | "pin-spotlight"
+            | "pin_spotlight" | "pinspotlight" => {
+                Self::parse_toggle_arg(arg).map(Self::SpotlightPin)
+            }
+            "add-stop" | "add_stop" | "addstop" => {
+                let caption = arg
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                Some(Self::AddStop(caption))
+            }
+            "next-stop" | "next_stop" | "nextstop" => Some(Self::NextStop),
+            "prev-stop" | "prev_stop" | "prevstop" => Some(Self::PrevStop),
+            "clear-stops" | "clear_stops" | "clearstops" => Some(Self::ClearStops),
+            "export-png" | "export_png" | "exportpng" => {
+                let path = arg
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                Some(Self::ExportPng(path))
+            }
             "eraser" => Self::parse_toggle_arg(arg).map(Self::Eraser),
+            "click-through" | "click_through" | "clickthrough" | "interact" => {
+                Self::parse_toggle_arg(arg).map(Self::ClickThrough)
+            }
             "save-board" | "save_board" | "saveboard" => {
                 let name = arg
                     .map(|s| s.trim())
@@ -177,9 +228,24 @@ impl Command {
             Self::Spotlight(Some(true)) => "tinytypehand://spotlight/on".into(),
             Self::Spotlight(Some(false)) => "tinytypehand://spotlight/off".into(),
             Self::Spotlight(None) => "tinytypehand://spotlight/toggle".into(),
+            Self::SpotlightShape(Some(sh)) => format!("tinytypehand://spotlight-shape/{}", sh.id()),
+            Self::SpotlightShape(None) => "tinytypehand://spotlight-shape/next".into(),
+            Self::SpotlightPin(Some(true)) => "tinytypehand://spotlight-pin/on".into(),
+            Self::SpotlightPin(Some(false)) => "tinytypehand://spotlight-pin/off".into(),
+            Self::SpotlightPin(None) => "tinytypehand://spotlight-pin/toggle".into(),
+            Self::AddStop(Some(cap)) => format!("tinytypehand://add-stop/{}", percent_encode(cap)),
+            Self::AddStop(None) => "tinytypehand://add-stop".into(),
+            Self::NextStop => "tinytypehand://next-stop".into(),
+            Self::PrevStop => "tinytypehand://prev-stop".into(),
+            Self::ClearStops => "tinytypehand://clear-stops".into(),
+            Self::ExportPng(Some(p)) => format!("tinytypehand://export-png/{}", percent_encode(p)),
+            Self::ExportPng(None) => "tinytypehand://export-png".into(),
             Self::Eraser(Some(true)) => "tinytypehand://eraser/on".into(),
             Self::Eraser(Some(false)) => "tinytypehand://eraser/off".into(),
             Self::Eraser(None) => "tinytypehand://eraser/toggle".into(),
+            Self::ClickThrough(Some(true)) => "tinytypehand://click-through/on".into(),
+            Self::ClickThrough(Some(false)) => "tinytypehand://click-through/off".into(),
+            Self::ClickThrough(None) => "tinytypehand://click-through/toggle".into(),
             Self::Undo => "tinytypehand://undo".into(),
             Self::Redo => "tinytypehand://redo".into(),
             Self::SaveBoard(Some(name)) => {
@@ -235,35 +301,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
-    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-    if let Err(e) = fs::write(&tmp, content) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            // On Windows, `fs::rename` fails if the destination already exists.
-            #[cfg(windows)]
-            {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp, path).is_ok() {
-                    return Ok(());
-                }
-            }
-            let _ = fs::remove_file(&tmp);
-            Err(first_err)
-        }
-    }
+    write_file_atomic(path, content, false)
 }
 
 fn read_bounded_ipc_file(path: &Path) -> Option<String> {
@@ -279,7 +317,7 @@ fn read_bounded_ipc_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn is_stale_file(path: &Path) -> bool {
+fn is_stale_file_with_max_age(path: &Path, max_age: Duration) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -288,7 +326,25 @@ fn is_stale_file(path: &Path) -> bool {
     };
     SystemTime::now()
         .duration_since(modified)
-        .is_ok_and(|age| age > STALE_COMMAND_AGE)
+        .is_ok_and(|age| age > max_age)
+}
+
+fn sweep_stale_root_processing_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".command.ipc.processing.")
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && is_stale_file_with_max_age(&path, max_age)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -387,7 +443,24 @@ impl Automation {
     }
 
     fn remove_state_in_dir(dir: &Path) {
-        let _ = fs::remove_file(dir.join("state.json"));
+        let state_path = dir.join("state.json");
+        if let Some(content) = read_bounded_ipc_file(&state_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) {
+                    if pid != std::process::id() as u64
+                        && pid > 0
+                        && pid <= u32::MAX as u64
+                        && is_process_alive(pid as u32)
+                    {
+                        log::info!(
+                            "Skipping state cleanup: state.json is owned by live PID {pid}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&state_path);
         let _ = fs::remove_file(dir.join("command.ipc"));
         let queue_dir = dir.join("commands");
         if let Ok(entries) = fs::read_dir(&queue_dir) {
@@ -402,9 +475,15 @@ impl Automation {
         Self::send_command_in_dir(&Preferences::app_data_dir(), cmd)
     }
 
+    /// Enqueues a command directly when the caller already verified a live instance (e.g. via
+    /// Windows' named single-instance kernel mutex during early startup before `state.json` exists).
+    pub fn enqueue_command(cmd: &Command) -> bool {
+        Self::enqueue_command_in_dir(&Preferences::app_data_dir(), cmd)
+    }
+
     fn send_command_in_dir(dir: &Path, cmd: &Command) -> bool {
         let state_path = dir.join("state.json");
-        let Ok(content) = fs::read_to_string(&state_path) else {
+        let Some(content) = read_bounded_ipc_file(&state_path) else {
             return false;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -413,6 +492,8 @@ impl Automation {
             return false;
         };
         let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) else {
+            log::warn!("Removing state file missing pid {:?}", state_path);
+            let _ = fs::remove_file(&state_path);
             return false;
         };
         if pid == 0 || pid > u32::MAX as u64 || !is_process_alive(pid as u32) {
@@ -449,16 +530,23 @@ impl Automation {
     }
 
     fn poll_command_in_dir(dir: &Path) -> Option<Command> {
+        Self::poll_command_in_dir_with_max_age(dir, STALE_COMMAND_AGE)
+    }
+
+    fn poll_command_in_dir_with_max_age(dir: &Path, max_age: Duration) -> Option<Command> {
+        // 0. Sweep stale `.command.ipc.processing.*` crash leftovers from the root data dir.
+        sweep_stale_root_processing_files(dir, max_age);
+
         // 1. Backwards-compatible check for external callers writing directly to `command.ipc`.
         let legacy_path = dir.join("command.ipc");
-        if legacy_path.exists() {
+        if fs::symlink_metadata(&legacy_path).is_ok_and(|m| m.is_file()) {
             let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
             let claimed = dir.join(format!(
                 ".command.ipc.processing.{}.{seq}",
                 std::process::id()
             ));
             if fs::rename(&legacy_path, &claimed).is_ok() {
-                let stale = is_stale_file(&claimed);
+                let stale = is_stale_file_with_max_age(&claimed, max_age);
                 let parsed = if stale {
                     None
                 } else {
@@ -480,21 +568,35 @@ impl Automation {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            let is_regular = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+            if !is_regular {
+                continue;
+            }
             if name.ends_with(".cmd") && !name.starts_with('.') {
                 cmd_files.push(path);
-            } else if name.ends_with(".tmp") && is_stale_file(&path) {
+            } else if (name.ends_with(".tmp") || name.starts_with(".cmd.processing."))
+                && is_stale_file_with_max_age(&path, max_age)
+            {
                 let _ = fs::remove_file(&path);
             }
         }
         cmd_files.sort();
 
         for path in cmd_files {
-            if is_stale_file(&path) {
+            if is_stale_file_with_max_age(&path, max_age) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let content = read_bounded_ipc_file(&path);
-            let _ = fs::remove_file(&path);
+            let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
+            let claimed = queue_dir.join(format!(
+                ".cmd.processing.{}.{seq}",
+                std::process::id()
+            ));
+            if fs::rename(&path, &claimed).is_err() {
+                continue;
+            }
+            let content = read_bounded_ipc_file(&claimed);
+            let _ = fs::remove_file(&claimed);
             if let Some(cmd) = content.and_then(|c| Command::from_url(&c)) {
                 return Some(cmd);
             }
@@ -525,9 +627,22 @@ fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        // On Windows, if state.json exists with a non-zero PID, assume running (cleaned up on exit).
-        true
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // ERROR_ACCESS_DENIED (5) means the process exists under another privilege level.
+                return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            CloseHandle(handle);
+            ok && exit_code == STILL_ACTIVE
+        }
     }
 }
 
@@ -637,6 +752,20 @@ mod tests {
             ("tinytypehand://eraser", Command::Eraser(None)),
             ("tinytypehand://eraser/on", Command::Eraser(Some(true))),
             ("tinytypehand://eraser/off", Command::Eraser(Some(false))),
+            ("tinytypehand://click-through", Command::ClickThrough(None)),
+            (
+                "tinytypehand://click-through/on",
+                Command::ClickThrough(Some(true)),
+            ),
+            (
+                "tinytypehand://click-through/off",
+                Command::ClickThrough(Some(false)),
+            ),
+            (
+                "tinytypehand://click-through/toggle",
+                Command::ClickThrough(None),
+            ),
+            ("tinytypehand://interact/on", Command::ClickThrough(Some(true))),
             ("tinytypehand://undo", Command::Undo),
             ("tinytypehand://redo", Command::Redo),
             ("tinytypehand://save-board", Command::SaveBoard(None)),
@@ -668,6 +797,65 @@ mod tests {
         assert_eq!(Command::from_url("tinytypehand://load-board"), None);
         assert_eq!(Command::from_url("tinytypehand://delete-board"), None);
         assert_eq!(Command::from_url("tinytypehand://hold/maybe"), None);
+        assert_eq!(Command::from_url("tinytypehand://click-through/maybe"), None);
+    }
+
+    #[test]
+    fn parse_click_through_cli_and_url_aliases() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            Command::from_cli_args(&args(&["click-through"])),
+            Some(Command::ClickThrough(None))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["click-through", "on"])),
+            Some(Command::ClickThrough(Some(true)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["click-through", "off"])),
+            Some(Command::ClickThrough(Some(false)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["click-through", "toggle"])),
+            Some(Command::ClickThrough(None))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["click_through", "1"])),
+            Some(Command::ClickThrough(Some(true)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["clickthrough", "false"])),
+            Some(Command::ClickThrough(Some(false)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["interact"])),
+            Some(Command::ClickThrough(None))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["interact", "on"])),
+            Some(Command::ClickThrough(Some(true)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["click-through", "invalid"])),
+            None
+        );
+
+        assert_eq!(
+            Command::from_url("tinyhand://interact/off"),
+            Some(Command::ClickThrough(Some(false)))
+        );
+        assert_eq!(
+            Command::ClickThrough(None).to_wire(),
+            "tinytypehand://click-through/toggle"
+        );
+        assert_eq!(
+            Command::ClickThrough(Some(true)).to_wire(),
+            "tinytypehand://click-through/on"
+        );
+        assert_eq!(
+            Command::ClickThrough(Some(false)).to_wire(),
+            "tinytypehand://click-through/off"
+        );
     }
 
     #[test]
@@ -788,7 +976,6 @@ mod tests {
     fn dead_or_invalid_pid_cleans_stale_state_file() {
         let dir = temp_ipc_dir("stale_pid");
         assert!(!is_process_alive(0));
-        #[cfg(unix)]
         assert!(is_process_alive(std::process::id()));
 
         // PID 0 is never alive; send_command should clean stale state.json and return false.
@@ -800,6 +987,122 @@ mod tests {
         fs::write(dir.join("state.json"), "{not valid json").unwrap();
         assert!(!Automation::send_command_in_dir(&dir, &Command::Toggle));
         assert!(!dir.join("state.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_spotlight_stage_and_export_commands() {
+        let cases = [
+            ("tinytypehand://spotlight-shape/slit", Command::SpotlightShape(Some(SpotlightShape::Slit))),
+            ("tinytypehand://spotlight-shape/rect", Command::SpotlightShape(Some(SpotlightShape::Rect))),
+            ("tinytypehand://spotlight-shape/next", Command::SpotlightShape(None)),
+            ("tinytypehand://spotlight-pin/on", Command::SpotlightPin(Some(true))),
+            ("tinytypehand://spotlight-pin/toggle", Command::SpotlightPin(None)),
+            ("tinytypehand://add-stop/Intro%20Slide", Command::AddStop(Some("Intro Slide".into()))),
+            ("tinytypehand://add-stop", Command::AddStop(None)),
+            ("tinytypehand://next-stop", Command::NextStop),
+            ("tinytypehand://prev-stop", Command::PrevStop),
+            ("tinytypehand://clear-stops", Command::ClearStops),
+            ("tinytypehand://export-png", Command::ExportPng(None)),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(Command::from_url(url), Some(expected.clone()), "url: {url}");
+            assert_eq!(Command::from_url(&expected.to_wire()), Some(expected));
+        }
+
+        // Multi-word style names and pin_spotlight aliases via CLI args.
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            Command::from_cli_args(&args(&["style", "My", "Custom", "Hand"])),
+            Some(Command::Style("my custom hand".into()))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["pin_spotlight", "off"])),
+            Some(Command::SpotlightPin(Some(false)))
+        );
+        assert_eq!(
+            Command::from_cli_args(&args(&["pinspotlight", "1"])),
+            Some(Command::SpotlightPin(Some(true)))
+        );
+    }
+
+    #[test]
+    fn missing_pid_and_non_regular_ipc_entries_are_handled_safely() {
+        let dir = temp_ipc_dir("missing_pid");
+
+        // State file missing `pid` should be cleaned up and return false.
+        fs::write(dir.join("state.json"), r#"{"active": true}"#).unwrap();
+        assert!(!Automation::send_command_in_dir(&dir, &Command::Toggle));
+        assert!(!dir.join("state.json").exists());
+
+        // Non-regular directory named `command.ipc` must not break polling or crash.
+        fs::create_dir_all(dir.join("command.ipc")).unwrap();
+        let q = dir.join("commands");
+        fs::create_dir_all(&q).unwrap();
+        fs::create_dir_all(q.join("00000000000000000001.cmd")).unwrap();
+        fs::write(
+            q.join("00000000000000000002-00000001-00000001.cmd"),
+            "tinytypehand://toggle",
+        )
+        .unwrap();
+        assert_eq!(Automation::poll_command_in_dir(&dir), Some(Command::Toggle));
+
+        // remove_state_in_dir must NOT delete state.json owned by another live process.
+        // PID 1 is always alive on Unix (launchd / init); skip check on non-Unix.
+        #[cfg(unix)]
+        {
+            let other_pid = if std::process::id() == 1 { 2 } else { 1 };
+            if is_process_alive(other_pid) {
+                fs::write(
+                    dir.join("state.json"),
+                    format!(r#"{{"pid": {other_pid}, "active": true}}"#),
+                )
+                .unwrap();
+                Automation::remove_state_in_dir(&dir);
+                assert!(
+                    dir.join("state.json").exists(),
+                    "remove_state_in_dir clobbered live PID {other_pid}'s state.json"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_commands_and_processing_leftovers_are_evicted() {
+        let dir = temp_ipc_dir("stale_evict");
+        let q = dir.join("commands");
+        fs::create_dir_all(&q).unwrap();
+
+        let root_leftover = dir.join(".command.ipc.processing.99999.0");
+        let queue_leftover = q.join(".cmd.processing.99999.1");
+        let tmp_leftover = q.join(".00001.tmp");
+        let stale_cmd = q.join("00000000000000000001-00000001-00000001.cmd");
+
+        fs::write(&root_leftover, "tinytypehand://toggle").unwrap();
+        fs::write(&queue_leftover, "tinytypehand://clear").unwrap();
+        fs::write(&tmp_leftover, "partial").unwrap();
+        fs::write(&stale_cmd, "tinytypehand://toggle").unwrap();
+
+        // Wait a tiny tick so the files are strictly older than `Duration::from_millis(1)`.
+        std::thread::sleep(Duration::from_millis(15));
+
+        assert_eq!(
+            Automation::poll_command_in_dir_with_max_age(&dir, Duration::from_millis(1)),
+            None
+        );
+        assert!(
+            !root_leftover.exists(),
+            "stale root .command.ipc.processing.* should be swept"
+        );
+        assert!(
+            !queue_leftover.exists(),
+            "stale queue .cmd.processing.* should be swept"
+        );
+        assert!(!tmp_leftover.exists(), "stale .tmp should be swept");
+        assert!(!stale_cmd.exists(), "stale .cmd should be evicted and removed");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -7,6 +7,11 @@ use crate::pointer_style::AssetStore;
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
+/// Maximum number of failed-load (`None`) markers kept in memory before stale
+/// negative entries are evicted. Keeps repeated lookups of missing/corrupted
+/// custom styles from hitting disk every frame while bounding memory usage.
+const MAX_FAILED_CACHE_ENTRIES: usize = 128;
+
 /// Caches egui thumbnail textures by pointer style ID, also memoizing failed
 /// loads (`None`) so missing or corrupted custom images are not retried from
 /// disk on every frame.
@@ -33,19 +38,29 @@ impl ThumbCache {
         store: &mut AssetStore,
         style_id: &str,
     ) -> Option<&TextureHandle> {
-        if style_id == "laser" {
+        if style_id == "laser" || style_id.is_empty() {
             return None;
         }
         if !self.textures.contains_key(style_id) {
-            let entry = store.get_thumbnail(style_id).map(|rgba| {
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                ctx.load_texture(
+            let entry = store.get_thumbnail(style_id).and_then(|rgba| {
+                let w = rgba.width() as usize;
+                let h = rgba.height() as usize;
+                let raw = rgba.as_raw();
+                let expected = w.checked_mul(h).and_then(|px| px.checked_mul(4))?;
+                if w == 0 || h == 0 || raw.len() != expected {
+                    return None;
+                }
+                let color_img = ColorImage::from_rgba_unmultiplied([w, h], raw);
+                Some(ctx.load_texture(
                     format!("thumb_{style_id}"),
                     color_img,
                     TextureOptions::LINEAR,
-                )
+                ))
             });
+            if entry.is_none() && self.failed_count() >= MAX_FAILED_CACHE_ENTRIES {
+                // Evict stale negative-cache entries while preserving loaded textures.
+                self.textures.retain(|_, v| v.is_some());
+            }
             self.textures.insert(style_id.to_string(), entry);
         }
         self.textures.get(style_id).and_then(|opt| opt.as_ref())
@@ -71,6 +86,11 @@ impl ThumbCache {
     /// Number of successfully loaded textures currently in the cache.
     pub fn cached_count(&self) -> usize {
         self.textures.values().filter(|v| v.is_some()).count()
+    }
+
+    /// Number of failed-load markers currently memoized in the cache.
+    pub fn failed_count(&self) -> usize {
+        self.textures.values().filter(|v| v.is_none()).count()
     }
 
     pub fn clear(&mut self) {
@@ -126,5 +146,30 @@ mod tests {
 
         cache.retain_styles(&["robot".to_string()]);
         assert_eq!(cache.cached_count(), 0);
+    }
+
+    #[test]
+    fn thumb_cache_bounds_failed_entries_and_preserves_loaded_textures() {
+        let mut cache = ThumbCache::new();
+        let ctx = egui::Context::default();
+        let mut store = AssetStore::new();
+
+        // Empty style ID never caches as failed.
+        assert!(cache.get_or_load(&ctx, &mut store, "").is_none());
+        assert_eq!(cache.failed_count(), 0);
+
+        // Load one valid builtin texture first.
+        assert!(cache.get_or_load(&ctx, &mut store, "lavender").is_some());
+        assert_eq!(cache.cached_count(), 1);
+
+        // Insert more missing IDs than MAX_FAILED_CACHE_ENTRIES; eviction must
+        // bound negative entries without dropping the valid loaded texture.
+        for i in 0..(MAX_FAILED_CACHE_ENTRIES + 16) {
+            let id = format!("__missing_style_{i}__");
+            assert!(cache.get_or_load(&ctx, &mut store, &id).is_none());
+        }
+        assert!(cache.failed_count() <= MAX_FAILED_CACHE_ENTRIES);
+        assert_eq!(cache.cached_count(), 1);
+        assert!(cache.get_or_load(&ctx, &mut store, "lavender").is_some());
     }
 }

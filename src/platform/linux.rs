@@ -1,4 +1,4 @@
-use crate::platform::{InputEvent, Rect, ScreenInfo};
+use crate::platform::{hyprland, InputEvent, Rect, ScreenInfo};
 use crate::preferences::InteractKey;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,30 @@ use x11rb::rust_connection::RustConnection;
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static X11_CONN: OnceLock<Mutex<Option<(RustConnection, usize)>>> = OnceLock::new();
+static WAYLAND_CURSOR: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+static WAYLAND_CTRL: AtomicBool = AtomicBool::new(false);
+static WAYLAND_ALT: AtomicBool = AtomicBool::new(false);
+static WAYLAND_META: AtomicBool = AtomicBool::new(false);
+static WAYLAND_SHIFT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && std::env::var("WINIT_UNIX_BACKEND")
+            .map(|v| !v.eq_ignore_ascii_case("x11"))
+            .unwrap_or(true)
+}
+
+pub fn update_wayland_cursor(x: f64, y: f64) {
+    let slot = WAYLAND_CURSOR.get_or_init(|| Mutex::new((0.0, 0.0)));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = (x, y);
+}
+
+pub fn update_wayland_modifiers(ctrl: bool, alt: bool, meta: bool, shift: bool) {
+    WAYLAND_CTRL.store(ctrl, Ordering::SeqCst);
+    WAYLAND_ALT.store(alt, Ordering::SeqCst);
+    WAYLAND_META.store(meta, Ordering::SeqCst);
+    WAYLAND_SHIFT.store(shift, Ordering::SeqCst);
+}
 
 pub fn has_input_permission() -> bool {
     true
@@ -55,6 +79,15 @@ where
 }
 
 pub fn cursor_position() -> (f64, f64) {
+    if is_wayland() {
+        if hyprland::is_hyprland() {
+            if let Some(pos) = hyprland::cursor_position() {
+                return pos;
+            }
+        }
+        let slot = WAYLAND_CURSOR.get_or_init(|| Mutex::new((0.0, 0.0)));
+        return *slot.lock().unwrap_or_else(|e| e.into_inner());
+    }
     with_x11(|conn, screen_num| {
         let root = conn.setup().roots.get(screen_num)?.root;
         let reply = conn.query_pointer(root).ok()?.reply().ok()?;
@@ -63,9 +96,17 @@ pub fn cursor_position() -> (f64, f64) {
     .unwrap_or((0.0, 0.0))
 }
 
-pub fn active_screen_for_cursor(_cx: f64, _cy: f64) -> ScreenInfo {
+pub fn active_screen_for_cursor(cx: f64, cy: f64) -> ScreenInfo {
+    if is_wayland() && hyprland::is_hyprland() {
+        if let Some(info) = hyprland::active_screen_for_cursor(cx, cy) {
+            return info;
+        }
+    }
     with_x11(|conn, screen_num| {
         let screen = conn.setup().roots.get(screen_num)?;
+        if screen.width_in_pixels == 0 || screen.height_in_pixels == 0 {
+            return None;
+        }
         Some(ScreenInfo {
             frame: Rect::new(
                 0.0,
@@ -79,7 +120,18 @@ pub fn active_screen_for_cursor(_cx: f64, _cy: f64) -> ScreenInfo {
     .unwrap_or_default()
 }
 
+pub fn active_work_area(screen: ScreenInfo) -> Rect {
+    screen.frame
+}
+
+pub fn is_in_system_bar(_x: f64, _y: f64) -> bool {
+    false
+}
+
 pub fn hide_cursor() {
+    if is_wayland() {
+        return;
+    }
     if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
         let hidden = with_x11(|conn, screen_num| {
             let root = conn.setup().roots.get(screen_num)?.root;
@@ -95,6 +147,9 @@ pub fn hide_cursor() {
 }
 
 pub fn show_cursor() {
+    if is_wayland() {
+        return;
+    }
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
         let _ = with_x11(|conn, screen_num| {
             let root = conn.setup().roots.get(screen_num)?.root;
@@ -136,6 +191,46 @@ pub fn configure_overlay_window(window: &winit::window::Window) {
 
 pub fn configure_toolbar_window(_window: &winit::window::Window) {}
 
+pub fn position_overlay_window(_window: &winit::window::Window, frame: Rect) {
+    if is_wayland() && hyprland::is_hyprland() {
+        hyprland::place_window(
+            "tinytypehand-overlay",
+            frame.x,
+            frame.y,
+            Some(frame.width),
+            Some(frame.height),
+        );
+        hyprland::raise_window("tinytypehand-overlay");
+    }
+}
+
+pub fn position_toolbar_window(_window: &winit::window::Window, rect: Rect) {
+    if is_wayland() && hyprland::is_hyprland() {
+        hyprland::place_window(
+            "tinytypehand-toolbar",
+            rect.x,
+            rect.y,
+            Some(rect.width),
+            Some(rect.height),
+        );
+        hyprland::raise_window("tinytypehand-toolbar");
+    }
+}
+
+pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {
+    if is_wayland() {
+        let _ = window.set_cursor_hittest(!click_through);
+    }
+}
+
+pub fn set_window_capture_excluded(_window: &winit::window::Window, _excluded: bool) {}
+
+pub fn set_toolbar_focusable(_window: &winit::window::Window, _focusable: bool) {}
+
+pub fn set_toolbar_click_through(_window: &winit::window::Window, _click_through: bool) {}
+
+pub fn set_high_res_timer(_on: bool) {}
+
 fn interact_key_x11_mask(key: InteractKey) -> u16 {
     match key {
         InteractKey::Alt => 0x08,  // Mod1Mask
@@ -146,10 +241,28 @@ fn interact_key_x11_mask(key: InteractKey) -> u16 {
 }
 
 pub fn arrow_modifier_held() -> bool {
+    if is_wayland() {
+        return WAYLAND_CTRL.load(Ordering::SeqCst);
+    }
     query_x11_mask(0x04) // ControlMask
 }
 
+pub fn shift_modifier_held() -> bool {
+    if is_wayland() {
+        return WAYLAND_SHIFT.load(Ordering::SeqCst);
+    }
+    query_x11_mask(0x01) // ShiftMask
+}
+
 pub fn interact_modifier_held(key: InteractKey) -> bool {
+    if is_wayland() {
+        return match key {
+            InteractKey::Alt => WAYLAND_ALT.load(Ordering::SeqCst),
+            InteractKey::Meta => WAYLAND_META.load(Ordering::SeqCst),
+            InteractKey::Ctrl => WAYLAND_CTRL.load(Ordering::SeqCst),
+            InteractKey::Off => false,
+        };
+    }
     let bit = interact_key_x11_mask(key);
     bit != 0 && query_x11_mask(bit)
 }
@@ -206,6 +319,13 @@ impl InputHook {
         if self.installed {
             return true;
         }
+        // On Wayland, overlay input arrives directly via winit window events (`push_event`).
+        // Never spawn an XWayland X11 polling thread alongside Wayland events, or clicks/drags
+        // will be delivered twice!
+        if is_wayland() {
+            self.installed = true;
+            return true;
+        }
         let Ok((conn, screen_num)) = RustConnection::connect(None) else {
             log::warn!("X11 display unavailable; running in Wayland best-effort fallback mode");
             return false;
@@ -228,13 +348,14 @@ impl InputHook {
                 let mut was_right_down = false;
                 let mut passing = false;
                 while !shutdown.load(Ordering::SeqCst) {
-                    thread::sleep(std::time::Duration::from_millis(8));
                     if !active.load(Ordering::SeqCst) {
                         was_down = false;
                         was_right_down = false;
                         passing = false;
+                        thread::sleep(std::time::Duration::from_millis(80));
                         continue;
                     }
+                    thread::sleep(std::time::Duration::from_millis(8));
                     let Ok(cookie) = conn.query_pointer(root) else {
                         continue;
                     };
@@ -310,6 +431,10 @@ impl InputHook {
 
     pub fn set_keys_pass_through(&self, _on: bool) {}
 
+    pub fn set_scroll_capture(&self, _on: bool) {}
+
+    pub fn set_tab_capture(&self, _on: bool) {}
+
     pub fn set_interact_key(&self, key: InteractKey) {
         *self.interact_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
     }
@@ -322,6 +447,12 @@ impl InputHook {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = rects;
+    }
+
+    pub fn set_global_hotkeys(&self, _shortcuts: &[crate::preferences::Shortcut]) {}
+
+    pub fn push_event(&self, ev: InputEvent) {
+        let _ = self._tx.send(ev);
     }
 
     pub fn try_recv(&self) -> Option<InputEvent> {

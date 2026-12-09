@@ -142,6 +142,7 @@ pub enum InputEvent {
     MouseDragged { x: f64, y: f64 },
     MouseUp,
     RightClick { x: f64, y: f64 },
+    Scroll { delta_y: f32, shift: bool },
     InteractDown,
     InteractUp,
     ArrowModifier(bool),
@@ -156,6 +157,17 @@ pub enum InputEvent {
     Redo,
     SaveBoard,
     ClearAll,
+    ToggleSpotlight,
+    ToggleHighlighter,
+    ToggleHold,
+    ToggleEraser,
+    PinSpotlight,
+    CycleSpotlightShape,
+    AddFocusStop,
+    NextFocusStop,
+    PrevFocusStop,
+    PickPinnedStyle(usize),
+    PenWidthStep(i8),
 }
 
 pub use imp::InputHook;
@@ -174,6 +186,14 @@ pub fn cursor_position() -> (f64, f64) {
 
 pub fn active_screen_for_cursor(x: f64, y: f64) -> ScreenInfo {
     imp::active_screen_for_cursor(x, y)
+}
+
+pub fn active_work_area(screen: ScreenInfo) -> Rect {
+    imp::active_work_area(screen)
+}
+
+pub fn is_in_system_bar(x: f64, y: f64) -> bool {
+    imp::is_in_system_bar(x, y)
 }
 
 pub fn hide_cursor() {
@@ -196,12 +216,330 @@ pub fn configure_toolbar_window(window: &winit::window::Window) {
     imp::configure_toolbar_window(window)
 }
 
+pub fn position_overlay_window(window: &winit::window::Window, frame: Rect) {
+    imp::position_overlay_window(window, frame)
+}
+
+pub fn position_toolbar_window(window: &winit::window::Window, rect: Rect) {
+    imp::position_toolbar_window(window, rect)
+}
+
+pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {
+    imp::set_overlay_click_through(window, click_through)
+}
+
+pub fn set_window_capture_excluded(window: &winit::window::Window, excluded: bool) {
+    imp::set_window_capture_excluded(window, excluded)
+}
+
+pub fn set_toolbar_focusable(window: &winit::window::Window, focusable: bool) {
+    imp::set_toolbar_focusable(window, focusable)
+}
+
+pub fn set_toolbar_click_through(window: &winit::window::Window, click_through: bool) {
+    imp::set_toolbar_click_through(window, click_through)
+}
+
+pub fn set_high_res_timer(on: bool) {
+    imp::set_high_res_timer(on)
+}
+
+pub fn is_wayland() -> bool {
+    imp::is_wayland()
+}
+
+pub fn update_wayland_cursor(x: f64, y: f64) {
+    imp::update_wayland_cursor(x, y)
+}
+
+pub fn update_wayland_modifiers(ctrl: bool, alt: bool, meta: bool, shift: bool) {
+    imp::update_wayland_modifiers(ctrl, alt, meta, shift)
+}
+
 pub fn arrow_modifier_held() -> bool {
     imp::arrow_modifier_held()
 }
 
+pub fn shift_modifier_held() -> bool {
+    imp::shift_modifier_held()
+}
+
 pub fn interact_modifier_held(key: InteractKey) -> bool {
     imp::interact_modifier_held(key)
+}
+
+/// Converts a Windows effective DPI value (96 = 100%, 144 = 150%, 192 = 200%) into a clamped
+/// logical scale factor.
+pub fn windows_dpi_to_scale(dpi: u32) -> f64 {
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f64 / 96.0).clamp(1.0, 4.0)
+    }
+}
+
+/// Recognizes Windows' synthetic AltGr `VK_LCONTROL` (0xA2) event emitted by `kbdclass`/`win32k`
+/// with scan code `0x21D` (541) right alongside `VK_RMENU`.
+pub fn is_altgr_synthetic_lctrl(vk: u16, scan_code: u32) -> bool {
+    vk == 0xA2 && scan_code == 0x21D
+}
+
+/// Maps a persisted `Shortcut.key` label to its Windows virtual-key code (`VK_*`) so
+/// `WH_KEYBOARD_LL` can pass rebound global hotkeys straight through to `RegisterHotKey`.
+pub fn shortcut_key_to_windows_vk(key: &str) -> Option<u16> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let b = upper.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return Some(b as u16);
+        }
+    }
+    match upper.as_str() {
+        "DIGIT0" => Some(0x30),
+        "DIGIT1" => Some(0x31),
+        "DIGIT2" => Some(0x32),
+        "DIGIT3" => Some(0x33),
+        "DIGIT4" => Some(0x34),
+        "DIGIT5" => Some(0x35),
+        "DIGIT6" => Some(0x36),
+        "DIGIT7" => Some(0x37),
+        "DIGIT8" => Some(0x38),
+        "DIGIT9" => Some(0x39),
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        "F13" => Some(0x7C),
+        "F14" => Some(0x7D),
+        "F15" => Some(0x7E),
+        "F16" => Some(0x7F),
+        "F17" => Some(0x80),
+        "F18" => Some(0x81),
+        "F19" => Some(0x82),
+        "F20" => Some(0x83),
+        "F21" => Some(0x84),
+        "F22" => Some(0x85),
+        "F23" => Some(0x86),
+        "F24" => Some(0x87),
+        "SPACE" => Some(0x20),
+        "ENTER" | "RETURN" => Some(0x0D),
+        "TAB" => Some(0x09),
+        "BACKSPACE" | "BACK" => Some(0x08),
+        "DELETE" | "DEL" => Some(0x2E),
+        "INSERT" | "INS" => Some(0x2D),
+        "ESCAPE" | "ESC" => Some(0x1B),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        "LEFT" | "ARROWLEFT" => Some(0x25),
+        "UP" | "ARROWUP" => Some(0x26),
+        "RIGHT" | "ARROWRIGHT" => Some(0x27),
+        "DOWN" | "ARROWDOWN" => Some(0x28),
+        "-" | "MINUS" => Some(0xBD),
+        "=" | "EQUAL" | "EQUALS" | "PLUS" => Some(0xBB),
+        "[" | "BRACKETLEFT" => Some(0xDB),
+        "]" | "BRACKETRIGHT" => Some(0xDD),
+        "\\" | "BACKSLASH" => Some(0xDC),
+        ";" | "SEMICOLON" => Some(0xBA),
+        "'" | "QUOTE" | "APOSTROPHE" => Some(0xDE),
+        "," | "COMMA" => Some(0xBC),
+        "." | "PERIOD" => Some(0xBE),
+        "/" | "SLASH" => Some(0xBF),
+        "`" | "BACKQUOTE" | "GRAVE" => Some(0xC0),
+        _ => None,
+    }
+}
+
+/// Composes a Windows `ToUnicodeEx` spacing dead-key character with a following base character
+/// into its precomposed NFC character, without mutating Windows' kernel keyboard buffer.
+pub fn compose_dead_key(dead: char, base: char) -> Option<char> {
+    if base == ' ' {
+        return Some(dead);
+    }
+    match dead {
+        '\'' | '´' => match base {
+            'a' => Some('á'),
+            'A' => Some('Á'),
+            'e' => Some('é'),
+            'E' => Some('É'),
+            'i' => Some('í'),
+            'I' => Some('Í'),
+            'o' => Some('ó'),
+            'O' => Some('Ó'),
+            'u' => Some('ú'),
+            'U' => Some('Ú'),
+            'y' => Some('ý'),
+            'Y' => Some('Ý'),
+            'c' => Some('ć'),
+            'C' => Some('Ć'),
+            'n' => Some('ń'),
+            'N' => Some('Ń'),
+            's' => Some('ś'),
+            'S' => Some('Ś'),
+            'z' => Some('ź'),
+            'Z' => Some('Ź'),
+            _ => None,
+        },
+        '`' => match base {
+            'a' => Some('à'),
+            'A' => Some('À'),
+            'e' => Some('è'),
+            'E' => Some('È'),
+            'i' => Some('ì'),
+            'I' => Some('Ì'),
+            'o' => Some('ò'),
+            'O' => Some('Ò'),
+            'u' => Some('ù'),
+            'U' => Some('Ù'),
+            _ => None,
+        },
+        '^' | 'ˆ' => match base {
+            'a' => Some('â'),
+            'A' => Some('Â'),
+            'e' => Some('ê'),
+            'E' => Some('Ê'),
+            'i' => Some('î'),
+            'I' => Some('Î'),
+            'o' => Some('ô'),
+            'O' => Some('Ô'),
+            'u' => Some('û'),
+            'U' => Some('Û'),
+            _ => None,
+        },
+        '~' | '˜' => match base {
+            'a' => Some('ã'),
+            'A' => Some('Ã'),
+            'n' => Some('ñ'),
+            'N' => Some('Ñ'),
+            'o' => Some('õ'),
+            'O' => Some('Õ'),
+            _ => None,
+        },
+        '"' | '¨' => match base {
+            'a' => Some('ä'),
+            'A' => Some('Ä'),
+            'e' => Some('ë'),
+            'E' => Some('Ë'),
+            'i' => Some('ï'),
+            'I' => Some('Ï'),
+            'o' => Some('ö'),
+            'O' => Some('Ö'),
+            'u' => Some('ü'),
+            'U' => Some('Ü'),
+            'y' => Some('ÿ'),
+            'Y' => Some('Ÿ'),
+            _ => None,
+        },
+        '¸' => match base {
+            'c' => Some('ç'),
+            'C' => Some('Ç'),
+            _ => None,
+        },
+        '°' | '˚' => match base {
+            'a' => Some('å'),
+            'A' => Some('Å'),
+            'u' => Some('ů'),
+            'U' => Some('Ů'),
+            _ => None,
+        },
+        'ˇ' => match base {
+            'c' => Some('č'),
+            'C' => Some('Č'),
+            'd' => Some('ď'),
+            'D' => Some('Ď'),
+            'e' => Some('ě'),
+            'E' => Some('Ě'),
+            'n' => Some('ň'),
+            'N' => Some('Ň'),
+            'r' => Some('ř'),
+            'R' => Some('Ř'),
+            's' => Some('š'),
+            'S' => Some('Š'),
+            't' => Some('ť'),
+            'T' => Some('Ť'),
+            'z' => Some('ž'),
+            'Z' => Some('Ž'),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Platform-agnostic double-Shift tap detector that rejects chorded modifiers (e.g. `Alt+Shift`,
+/// `Ctrl+Shift+Z`, `Shift+Tab`) and interrupted presses.
+#[derive(Debug, Default)]
+pub struct DoubleShiftDetector {
+    shift_down_at: Option<std::time::Instant>,
+    last_tap_at: Option<std::time::Instant>,
+    interrupted: bool,
+}
+
+impl DoubleShiftDetector {
+    pub fn reset(&mut self) {
+        self.shift_down_at = None;
+        self.last_tap_at = None;
+        self.interrupted = false;
+    }
+
+    pub fn interrupt(&mut self) {
+        self.interrupted = true;
+        self.last_tap_at = None;
+    }
+
+    pub fn on_shift_change(
+        &mut self,
+        shift_down: bool,
+        other_modifiers_held: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if other_modifiers_held {
+            self.shift_down_at = None;
+            self.interrupt();
+            return false;
+        }
+        if shift_down {
+            if self.shift_down_at.is_none() {
+                self.shift_down_at = Some(now);
+                self.interrupted = false;
+            }
+            return false;
+        }
+        let Some(down_at) = self.shift_down_at.take() else {
+            return false;
+        };
+        if self.interrupted
+            || now
+                .checked_duration_since(down_at)
+                .is_none_or(|d| d >= std::time::Duration::from_millis(300))
+        {
+            self.last_tap_at = None;
+            return false;
+        }
+        if let Some(prev) = self.last_tap_at {
+            if down_at
+                .checked_duration_since(prev)
+                .is_some_and(|gap| gap < std::time::Duration::from_millis(350))
+            {
+                self.last_tap_at = None;
+                return true;
+            }
+        }
+        self.last_tap_at = Some(now);
+        false
+    }
 }
 
 #[cfg(test)]
@@ -293,70 +631,60 @@ mod tests {
         // Empty slice falls back to default
         assert_eq!(select_screen_for_cursor(&[], 10.0, 10.0), ScreenInfo::default());
     }
-}
 
-pub fn is_wayland() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        imp::is_wayland()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
+    #[test]
+    fn windows_dpi_scale_and_altgr_and_dead_keys_and_vk_mapping() {
+        assert_eq!(windows_dpi_to_scale(0), 1.0);
+        assert_eq!(windows_dpi_to_scale(96), 1.0);
+        assert!((windows_dpi_to_scale(144) - 1.5).abs() < 1e-6);
+        assert_eq!(windows_dpi_to_scale(192), 2.0);
+        assert_eq!(windows_dpi_to_scale(960), 4.0);
 
-pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {
-    #[cfg(target_os = "linux")]
-    {
-        imp::set_overlay_click_through(window, click_through);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (window, click_through);
-    }
-}
+        assert!(is_altgr_synthetic_lctrl(0xA2, 0x21D));
+        assert!(!is_altgr_synthetic_lctrl(0xA2, 0x01D));
+        assert!(!is_altgr_synthetic_lctrl(0xA3, 0x21D));
 
-pub fn position_overlay_window(window: &winit::window::Window, rect: Rect) {
-    #[cfg(target_os = "linux")]
-    {
-        imp::position_overlay_window(window, rect);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (window, rect);
-    }
-}
+        assert_eq!(compose_dead_key('\'', 'e'), Some('é'));
+        assert_eq!(compose_dead_key('´', 'a'), Some('á'));
+        assert_eq!(compose_dead_key('^', 'o'), Some('ô'));
+        assert_eq!(compose_dead_key('~', 'n'), Some('ñ'));
+        assert_eq!(compose_dead_key('"', 'u'), Some('ü'));
+        assert_eq!(compose_dead_key('ˇ', 's'), Some('š'));
+        assert_eq!(compose_dead_key('\'', ' '), Some('\''));
+        assert_eq!(compose_dead_key('\'', 'x'), None);
 
-pub fn position_toolbar_window(window: &winit::window::Window, rect: Rect) {
-    #[cfg(target_os = "linux")]
-    {
-        imp::position_toolbar_window(window, rect);
+        assert_eq!(shortcut_key_to_windows_vk("h"), Some(0x48));
+        assert_eq!(shortcut_key_to_windows_vk("X"), Some(0x58));
+        assert_eq!(shortcut_key_to_windows_vk("F9"), Some(0x78));
+        assert_eq!(shortcut_key_to_windows_vk("Backspace"), Some(0x08));
+        assert_eq!(shortcut_key_to_windows_vk("["), Some(0xDB));
+        assert_eq!(shortcut_key_to_windows_vk(""), None);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (window, rect);
-    }
-}
 
-pub fn update_wayland_cursor(x: f64, y: f64) {
-    #[cfg(target_os = "linux")]
-    {
-        imp::update_wayland_cursor(x, y);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (x, y);
-    }
-}
+    #[test]
+    fn shared_double_shift_rejects_alt_shift_and_interrupted_chords() {
+        let mut det = DoubleShiftDetector::default();
+        let t0 = std::time::Instant::now();
 
-pub fn update_wayland_modifiers(ctrl: bool, alt: bool, meta: bool) {
-    #[cfg(target_os = "linux")]
-    {
-        imp::update_wayland_modifiers(ctrl, alt, meta);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (ctrl, alt, meta);
+        // Fast clean double-tap triggers once
+        assert!(!det.on_shift_change(true, false, t0));
+        assert!(!det.on_shift_change(false, false, t0 + std::time::Duration::from_millis(60)));
+        assert!(!det.on_shift_change(true, false, t0 + std::time::Duration::from_millis(140)));
+        assert!(det.on_shift_change(false, false, t0 + std::time::Duration::from_millis(200)));
+
+        // Alt+Shift layout switch never triggers
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert!(!det.on_shift_change(true, true, t1));
+        assert!(!det.on_shift_change(false, true, t1 + std::time::Duration::from_millis(40)));
+        assert!(!det.on_shift_change(true, false, t1 + std::time::Duration::from_millis(100)));
+        assert!(!det.on_shift_change(false, false, t1 + std::time::Duration::from_millis(150)));
+
+        // Shift+Tab interrupted by Tab never triggers
+        let t2 = t0 + std::time::Duration::from_secs(2);
+        assert!(!det.on_shift_change(true, false, t2));
+        det.interrupt();
+        assert!(!det.on_shift_change(false, false, t2 + std::time::Duration::from_millis(50)));
+        assert!(!det.on_shift_change(true, false, t2 + std::time::Duration::from_millis(100)));
+        assert!(!det.on_shift_change(false, false, t2 + std::time::Duration::from_millis(150)));
     }
 }

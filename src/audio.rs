@@ -1,7 +1,8 @@
 use crate::pointer_style::AssetStore;
 use crate::preferences::TapSoundChoice;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -10,11 +11,71 @@ use std::time::{Duration, Instant};
 
 const AUDIO_QUEUE_CAPACITY: usize = 32;
 const AUDIO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const AUDIO_INACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const AUDIO_DEVICE_RETRY_BACKOFF: Duration = Duration::from_secs(3);
+const AUDIO_DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const STALE_SINK_TIMEOUT: Duration = Duration::from_millis(1800);
+const MAX_CONCURRENT_SINKS: usize = 12;
+const MIN_TAP_RETRIGGER_GAP: Duration = Duration::from_millis(25);
+const MIN_TYPEWRITER_KEY_RETRIGGER_GAP: Duration = Duration::from_millis(12);
+const MIN_EFFECT_RETRIGGER_GAP: Duration = Duration::from_millis(40);
 
 const MIN_PITCH: f32 = 0.5;
 const MAX_PITCH: f32 = 2.0;
 const MAX_VOLUME: f32 = 1.5;
+
+#[derive(Default)]
+struct RetriggerLimiter {
+    last_tap: Option<Instant>,
+    last_key: Option<Instant>,
+    last_bell: Option<Instant>,
+    last_zip: Option<Instant>,
+}
+
+impl RetriggerLimiter {
+    fn check_and_stamp(slot: &mut Option<Instant>, now: Instant, min_gap: Duration) -> bool {
+        if let Some(prev) = *slot {
+            if now.saturating_duration_since(prev) < min_gap {
+                return false;
+            }
+        }
+        *slot = Some(now);
+        true
+    }
+
+    fn allow_tap(&mut self, now: Instant) -> bool {
+        Self::check_and_stamp(&mut self.last_tap, now, MIN_TAP_RETRIGGER_GAP)
+    }
+
+    fn allow_key(&mut self, now: Instant) -> bool {
+        Self::check_and_stamp(&mut self.last_key, now, MIN_TYPEWRITER_KEY_RETRIGGER_GAP)
+    }
+
+    fn allow_bell(&mut self, now: Instant) -> bool {
+        Self::check_and_stamp(&mut self.last_bell, now, MIN_EFFECT_RETRIGGER_GAP)
+    }
+
+    fn allow_zip(&mut self, now: Instant) -> bool {
+        Self::check_and_stamp(&mut self.last_zip, now, MIN_EFFECT_RETRIGGER_GAP)
+    }
+}
+
+/// Prunes finished voices and evicts the oldest active voice(s) so at most `max_voices - 1`
+/// voices remain before pushing a new voice (keeping total concurrent voices `<= max_voices`).
+fn enforce_polyphony_cap<T>(
+    slots: &mut VecDeque<T>,
+    max_voices: usize,
+    mut is_finished: impl FnMut(&T) -> bool,
+    mut on_evict: impl FnMut(T),
+) {
+    slots.retain(|slot| !is_finished(slot));
+    let target = max_voices.saturating_sub(1);
+    while slots.len() > target {
+        if let Some(oldest) = slots.pop_front() {
+            on_evict(oldest);
+        }
+    }
+}
 
 fn sanitize_pitch(pitch: f32) -> f32 {
     if pitch.is_finite() {
@@ -38,6 +99,7 @@ enum AudioCmd {
     PlayTypewriterBell,
     PlayTypewriterZip,
     Warm,
+    IdleHint,
     Shutdown,
 }
 
@@ -73,6 +135,10 @@ impl TapSound {
         self.send_nonblocking(AudioCmd::Warm);
     }
 
+    pub fn hint_idle(&self) {
+        self.send_nonblocking(AudioCmd::IdleHint);
+    }
+
     pub fn play(&self, choice: TapSoundChoice) {
         self.send_nonblocking(AudioCmd::Play(choice));
     }
@@ -101,31 +167,129 @@ impl Drop for TapSound {
     }
 }
 
-fn load_all_wavs() -> HashMap<TapSoundChoice, Arc<[u8]>> {
+#[derive(Clone)]
+struct DecodedWav {
+    samples: Arc<[f32]>,
+    channels: u16,
+    sample_rate: u32,
+}
+
+struct ArcSamplesSource {
+    samples: Arc<[f32]>,
+    idx: usize,
+    channels: u16,
+    sample_rate: u32,
+}
+
+impl Iterator for ArcSamplesSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        let s = *self.samples.get(self.idx)?;
+        self.idx += 1;
+        Some(s)
+    }
+}
+
+impl Source for ArcSamplesSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        let frames = self.samples.len() / (self.channels.max(1) as usize);
+        Some(Duration::from_secs_f64(
+            frames as f64 / self.sample_rate.max(1) as f64,
+        ))
+    }
+}
+
+const MAX_WAV_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn load_all_wavs() -> HashMap<TapSoundChoice, DecodedWav> {
     let mut map = HashMap::new();
     for &choice in TapSoundChoice::ALL {
         let rel = format!("sounds/tap_{}.wav", choice.id());
         if let Some(path) = AssetStore::find_asset_path(&rel) {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_WAV_FILE_BYTES {
+                log::warn!("Skipping WAV asset '{}' (not a file or exceeds 4 MiB)", rel);
+                continue;
+            }
             if let Ok(bytes) = std::fs::read(&path) {
-                map.insert(choice, Arc::from(bytes));
+                if let Ok(dec) = Decoder::new_wav(Cursor::new(bytes)) {
+                    let channels = dec.channels().max(1);
+                    let sample_rate = dec.sample_rate().max(8000);
+                    let samples: Vec<f32> = dec
+                        .convert_samples::<f32>()
+                        .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+                        .collect();
+                    if !samples.is_empty() {
+                        map.insert(
+                            choice,
+                            DecodedWav {
+                                samples: Arc::from(samples),
+                                channels,
+                                sample_rate,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
     map
 }
 
+fn should_reopen_audio_device(opened: Option<&str>, current: Option<&str>) -> bool {
+    match (opened, current) {
+        (Some(a), Some(b)) => a != b,
+        // Device unplugged (opened had a name, now no default device exists) or newly appeared.
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
+fn current_default_output_device_name() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+
+struct TrackedSink {
+    sink: Sink,
+    started_at: Instant,
+}
+
 struct AudioOutputManager {
     output: Option<(OutputStream, OutputStreamHandle)>,
+    opened_device_name: Option<String>,
+    last_device_check: Instant,
+    active_sinks: VecDeque<TrackedSink>,
     last_used: Instant,
+    idle_timeout: Duration,
     next_retry_at: Option<Instant>,
     device_unavailable_logged: bool,
 }
 
 impl AudioOutputManager {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             output: None,
-            last_used: Instant::now(),
+            opened_device_name: None,
+            last_device_check: now,
+            active_sinks: VecDeque::with_capacity(MAX_CONCURRENT_SINKS),
+            last_used: now,
+            idle_timeout: AUDIO_IDLE_TIMEOUT,
             next_retry_at: None,
             device_unavailable_logged: false,
         }
@@ -135,10 +299,45 @@ impl AudioOutputManager {
         self.output.is_some()
     }
 
+    /// Prunes finished sinks and detects a stalled WASAPI stream (where a `<0.5s` SFX sink stays
+    /// non-empty past `STALE_SINK_TIMEOUT` because the OS audio endpoint was invalidated).
+    fn prune_finished_sinks(&mut self) -> bool {
+        let now = Instant::now();
+        let mut stalled = false;
+        self.active_sinks.retain(|entry| {
+            if entry.sink.empty() {
+                return false;
+            }
+            if now.saturating_duration_since(entry.started_at) >= STALE_SINK_TIMEOUT {
+                stalled = true;
+                entry.sink.stop();
+                return false;
+            }
+            true
+        });
+        stalled
+    }
+
     fn release_if_idle(&mut self) {
-        if self.output.is_some() && self.last_used.elapsed() >= AUDIO_IDLE_TIMEOUT {
+        let stalled = self.prune_finished_sinks();
+        if stalled {
+            self.active_sinks.clear();
             self.output = None;
+            self.opened_device_name = None;
+            return;
         }
+        if self.output.is_some()
+            && self.active_sinks.is_empty()
+            && self.last_used.elapsed() >= self.idle_timeout
+        {
+            self.output = None;
+            self.opened_device_name = None;
+        }
+    }
+
+    fn hint_idle(&mut self) {
+        self.idle_timeout = AUDIO_INACTIVE_IDLE_TIMEOUT;
+        self.release_if_idle();
     }
 
     fn try_open(&mut self) -> bool {
@@ -148,15 +347,20 @@ impl AudioOutputManager {
                 return false;
             }
         }
+        let dev_name = current_default_output_device_name();
         match OutputStream::try_default() {
             Ok(pair) => {
                 self.output = Some(pair);
+                self.opened_device_name = dev_name;
+                self.last_device_check = now;
                 self.next_retry_at = None;
                 self.device_unavailable_logged = false;
                 true
             }
             Err(e) => {
+                self.active_sinks.clear();
                 self.output = None;
+                self.opened_device_name = None;
                 self.next_retry_at = Some(now + AUDIO_DEVICE_RETRY_BACKOFF);
                 if !self.device_unavailable_logged {
                     log::info!("Audio output unavailable ({e}); continuing silently");
@@ -167,33 +371,84 @@ impl AudioOutputManager {
         }
     }
 
+    fn check_device_health(&mut self) {
+        let stalled = self.prune_finished_sinks();
+        if stalled {
+            log::info!("Audio output stream stalled (device invalidated); reopening default device");
+            self.active_sinks.clear();
+            self.output = None;
+            self.opened_device_name = None;
+            self.next_retry_at = None;
+            return;
+        }
+        if self.output.is_some()
+            && self.last_device_check.elapsed() >= AUDIO_DEVICE_CHECK_INTERVAL
+        {
+            self.last_device_check = Instant::now();
+            let current = current_default_output_device_name();
+            if should_reopen_audio_device(self.opened_device_name.as_deref(), current.as_deref()) {
+                log::info!("Default audio output device changed or disconnected; resetting stream");
+                self.active_sinks.clear();
+                self.output = None;
+                self.opened_device_name = None;
+                self.next_retry_at = None;
+            }
+        }
+    }
+
     fn warm(&mut self) {
         self.last_used = Instant::now();
+        self.idle_timeout = AUDIO_IDLE_TIMEOUT;
+        self.check_device_health();
         if self.output.is_none() {
             let _ = self.try_open();
         }
     }
 
+    fn track_sink(&mut self, sink: Sink) {
+        let now = Instant::now();
+        enforce_polyphony_cap(
+            &mut self.active_sinks,
+            MAX_CONCURRENT_SINKS,
+            |s| s.sink.empty() || now.saturating_duration_since(s.started_at) >= STALE_SINK_TIMEOUT,
+            |oldest| oldest.sink.stop(),
+        );
+        self.active_sinks.push_back(TrackedSink {
+            sink,
+            started_at: now,
+        });
+    }
+
     fn play_with<F>(&mut self, mut try_play: F)
     where
-        F: FnMut(&OutputStreamHandle) -> bool,
+        F: FnMut(&OutputStreamHandle) -> Option<Sink>,
     {
         self.last_used = Instant::now();
+        self.idle_timeout = AUDIO_IDLE_TIMEOUT;
+        self.check_device_health();
         if self.output.is_none() && !self.try_open() {
             return;
         }
-        let played = self
+        let sink = self
             .output
             .as_ref()
-            .is_some_and(|(_, handle)| try_play(handle));
-        if !played {
-            // Rebuild output stream once if the active audio device changed or disconnected.
-            self.output = None;
-            self.next_retry_at = None;
-            if self.try_open() {
-                if let Some((_, ref handle)) = self.output {
-                    let _ = try_play(handle);
-                }
+            .and_then(|(_, handle)| try_play(handle));
+        if let Some(sink) = sink {
+            self.track_sink(sink);
+            return;
+        }
+        // Rebuild output stream once if the active audio device changed or disconnected.
+        self.active_sinks.clear();
+        self.output = None;
+        self.opened_device_name = None;
+        self.next_retry_at = None;
+        if self.try_open() {
+            let retry_sink = self
+                .output
+                .as_ref()
+                .and_then(|(_, handle)| try_play(handle));
+            if let Some(sink) = retry_sink {
+                self.track_sink(sink);
             }
         }
     }
@@ -202,6 +457,7 @@ impl AudioOutputManager {
 fn audio_worker(rx: Receiver<AudioCmd>) {
     let buffers = load_all_wavs();
     let mut manager = AudioOutputManager::new();
+    let mut limiter = RetriggerLimiter::default();
 
     loop {
         let cmd = if manager.is_open() {
@@ -221,74 +477,79 @@ fn audio_worker(rx: Receiver<AudioCmd>) {
         };
 
         let Some(cmd) = cmd else { continue };
+        let now = Instant::now();
         match cmd {
             AudioCmd::Shutdown => break,
             AudioCmd::Warm => manager.warm(),
+            AudioCmd::IdleHint => manager.hint_idle(),
             AudioCmd::Play(choice) => {
-                let Some(bytes) = buffers.get(&choice).cloned() else {
+                if !limiter.allow_tap(now) {
+                    continue;
+                }
+                let Some(wav) = buffers.get(&choice).cloned() else {
                     continue;
                 };
-                manager.play_with(|handle| play_on_handle(handle, bytes.clone(), 1.0, 1.0));
+                manager.play_with(|handle| build_wav_sink(handle, &wav, 1.0, 1.0));
             }
             AudioCmd::PlayTypewriterKey { pitch, volume } => {
                 let pitch = sanitize_pitch(pitch);
                 let volume = sanitize_volume(volume);
-                if volume <= 0.0 {
+                if volume <= 0.0 || !limiter.allow_key(now) {
                     continue;
                 }
-                if let Some(bytes) = buffers.get(&TapSoundChoice::Typewriter).cloned() {
-                    manager.play_with(|handle| {
-                        play_on_handle(handle, bytes.clone(), pitch, volume)
-                    });
+                if let Some(wav) = buffers.get(&TapSoundChoice::Typewriter).cloned() {
+                    manager.play_with(|handle| build_wav_sink(handle, &wav, pitch, volume));
                 } else {
                     manager.play_with(|handle| {
-                        play_source(handle, TypewriterKeyClick::new(pitch, volume))
+                        build_source_sink(handle, TypewriterKeyClick::new(pitch, volume))
                     });
                 }
             }
             AudioCmd::PlayTypewriterBell => {
-                manager.play_with(|handle| play_source(handle, TypewriterBell::new()));
+                if !limiter.allow_bell(now) {
+                    continue;
+                }
+                manager.play_with(|handle| build_source_sink(handle, TypewriterBell::new()));
             }
             AudioCmd::PlayTypewriterZip => {
-                manager.play_with(|handle| play_source(handle, PaperZip::new()));
+                if !limiter.allow_zip(now) {
+                    continue;
+                }
+                manager.play_with(|handle| build_source_sink(handle, PaperZip::new()));
             }
         }
     }
 }
 
-fn play_on_handle(
+fn build_wav_sink(
     handle: &OutputStreamHandle,
-    bytes: Arc<[u8]>,
+    wav: &DecodedWav,
     speed: f32,
     volume: f32,
-) -> bool {
+) -> Option<Sink> {
     let speed = sanitize_pitch(speed);
     let volume = sanitize_volume(volume);
     if volume <= 0.0 {
-        return true;
+        return None;
     }
-    let cursor = Cursor::new(bytes);
-    let Ok(source) = Decoder::new_wav(cursor) else {
-        return false;
+    let source = ArcSamplesSource {
+        samples: wav.samples.clone(),
+        idx: 0,
+        channels: wav.channels,
+        sample_rate: wav.sample_rate,
     };
-    let Ok(sink) = Sink::try_new(handle) else {
-        return false;
-    };
+    let sink = Sink::try_new(handle).ok()?;
     sink.append(source.speed(speed).amplify(volume));
-    sink.detach();
-    true
+    Some(sink)
 }
 
-fn play_source<S>(handle: &OutputStreamHandle, source: S) -> bool
+fn build_source_sink<S>(handle: &OutputStreamHandle, source: S) -> Option<Sink>
 where
     S: Source<Item = f32> + Send + 'static,
 {
-    let Ok(sink) = Sink::try_new(handle) else {
-        return false;
-    };
+    let sink = Sink::try_new(handle).ok()?;
     sink.append(source);
-    sink.detach();
-    true
+    Some(sink)
 }
 
 /// Synthesizes a crisp mechanical typewriter key strike fallback when WAV assets aren't present.
@@ -574,5 +835,74 @@ mod tests {
         // Zero/NaN volume should be ignored early.
         sound.play_typewriter_key(1.0, 0.0);
         sound.play_typewriter_key(1.0, f32::NAN);
+    }
+
+    #[test]
+    fn retrigger_limiter_enforces_per_channel_minimum_gaps() {
+        let mut limiter = RetriggerLimiter::default();
+        let t0 = Instant::now();
+
+        // First trigger on each channel is allowed.
+        assert!(limiter.allow_tap(t0));
+        assert!(limiter.allow_key(t0));
+        assert!(limiter.allow_bell(t0));
+        assert!(limiter.allow_zip(t0));
+
+        // Immediate retriggers are suppressed independently per channel.
+        assert!(!limiter.allow_tap(t0 + Duration::from_millis(10)));
+        assert!(!limiter.allow_key(t0 + Duration::from_millis(5)));
+        assert!(!limiter.allow_bell(t0 + Duration::from_millis(20)));
+        assert!(!limiter.allow_zip(t0 + Duration::from_millis(20)));
+
+        // Key becomes eligible at 12ms while tap is still gated until 25ms.
+        assert!(limiter.allow_key(t0 + MIN_TYPEWRITER_KEY_RETRIGGER_GAP));
+        assert!(!limiter.allow_tap(t0 + MIN_TYPEWRITER_KEY_RETRIGGER_GAP));
+
+        // Tap becomes eligible at 25ms; bell/zip at 40ms.
+        assert!(limiter.allow_tap(t0 + MIN_TAP_RETRIGGER_GAP));
+        assert!(!limiter.allow_bell(t0 + MIN_TAP_RETRIGGER_GAP));
+        assert!(limiter.allow_bell(t0 + MIN_EFFECT_RETRIGGER_GAP));
+        assert!(limiter.allow_zip(t0 + MIN_EFFECT_RETRIGGER_GAP));
+    }
+
+    #[test]
+    fn polyphony_cap_prunes_finished_and_steals_oldest_active_voice() {
+        #[derive(Debug, PartialEq)]
+        struct Voice {
+            id: usize,
+            done: bool,
+        }
+
+        let mut slots = VecDeque::from([
+            Voice { id: 1, done: true },
+            Voice { id: 2, done: false },
+            Voice { id: 3, done: false },
+            Voice { id: 4, done: false },
+        ]);
+        let mut evicted = Vec::new();
+        // Cap = 3 -> after pruning finished id=1, 3 active voices remain (2,3,4).
+        // To make room for a new voice, oldest active (2) must be evicted -> leaving [3, 4].
+        enforce_polyphony_cap(
+            &mut slots,
+            3,
+            |v| v.done,
+            |v| evicted.push(v.id),
+        );
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(
+            slots.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        slots.push_back(Voice { id: 5, done: false });
+        assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    fn device_health_detects_switch_and_unplug() {
+        assert!(!should_reopen_audio_device(Some("Speakers"), Some("Speakers")));
+        assert!(should_reopen_audio_device(Some("Speakers"), Some("Headphones")));
+        assert!(should_reopen_audio_device(Some("USB Headset"), None));
+        assert!(should_reopen_audio_device(None, Some("Speakers")));
+        assert!(!should_reopen_audio_device(None, None));
     }
 }

@@ -10,12 +10,11 @@ TinyTypeHand is a cross-platform Rust screen pointer, annotation, and mechanical
 
 - **36 Built-in Hand Pointers + Laser Dot + Custom PNGs** — Automatic alpha-channel geometry measurement (hand, wrist, rod, and tip) so custom PNG hands align naturally on the stick.
 - **120 Hz GPU-Accelerated Transparent Overlay** — Rendered with `wgpu` featuring spring-like grip follow, tap press animation, and soft drop shadow.
-- **Live Mechanical Typewriter Overlay** — Just start typing while the pointer is active to stamp bold mechanical text strips right at the cursor, complete with carriage recoil, subtle typebar jitter, impact sparks, auto-stacking, and typewriter audio.
-- **Tap & Draw Annotations + Translucent Highlighter** — Clicks are intercepted so nothing underneath gets accidentally triggered; hold and drag to draw smooth quadratic-curve ink strokes, toggle **Highlighter mode** for wide translucent marker strokes, or hold **⌘** (macOS) / **Ctrl** (Linux & Windows) while dragging to snap an arrowhead.
-- **Hold / Pin Mode & Persistent Annotations** — Pin all drawings and typed strips so they stay on screen until manually cleared, preserve annotations across hide/show toggles, and automatically save/restore your working session.
-- **Undo / Redo & Selective Eraser** — Step backward/forward with `⌘Z` / `⇧⌘Z` (`Ctrl+Z` / `Ctrl+Shift+Z`), use the **Eraser tool** to click or drag over individual strokes/notes, or simply **Right-click** any stroke or typed strip to delete it on the spot.
-- **Cursor Spotlight / Focus Dimmer** — Dim the surrounding screen around your cursor with configurable radius and opacity for laser-focused demos and talks.
-- **Saved Boards** — Snapshot your current drawings and typed notes into named boards (`⌘S` / `Ctrl+S` or via the toolbar Boards tray), switch between boards on demand, or delete old ones.
+- **Tap & Draw Annotations + Smart Shapes & Translucent Highlighter** — Clicks are intercepted with optional expanding SDF **Tap Ripples**; hold and drag for smooth quadratic-curve ink strokes, hold **Shift** for angle-snapped straight lines, **⌘/Ctrl** for arrows, **Shift+⌘/Ctrl** for crisp callout boxes, pause briefly mid-stroke for **Smart Shapes** (auto-snaps lines, circles, ovals, and boxes), or toggle **Highlighter mode** and tune pen thickness (`S`/`M`/`L`/`XL`).
+- **Spotlight Stage (Circle, Reading Slit, Box, Pin & Guided Focus Stops)** — Spring-animated GPU Spotlight dimmer with subtle luminous rim, live **scroll-to-resize** (`Shift+Scroll` for opacity), **Circle / Reading Slit / Rounded Box** shapes, **Pin-in-place** so your hand can move freely to point & draw, and numbered **Focus Stops** (`⌘D` / `Ctrl+D` to drop, `Tab` / `Shift+Tab` to smoothly glide from stop to stop, saved inside Boards!).
+- **Live Mechanical Typewriter Overlay** — Right-click empty space (or start typing directly) while the pointer is active to stamp bold mechanical text strips right at the cursor, complete with carriage recoil, subtle typebar jitter, impact sparks, configurable text scale (`S`/`M`/`L`), `⌘/Ctrl+drag` strip repositioning, `Shift+Enter` pinning, auto-stacking, and typewriter audio.
+- **Hold / Pin Mode, Per-Monitor Canvases & PNG Export** — Pin all drawings and typed strips, preserve annotations independently per display across multi-monitor setups, save/restore named **Boards** (including Focus Stops), and export crisp **transparent PNGs** with one click.
+- **Stealth Toolbar & Zero-Conflict Presentation Shortcuts** — Optionally hide the floating dark-glass toolbar from Zoom/OBS screen capture (`Settings → Appearance`), and toggle Spotlight (`⌘L`/`Ctrl+L`), Highlighter (`⌘H`/`Ctrl+H`), Hold (`⌘P`/`Ctrl+P`), Eraser (`⌘E`/`Ctrl+E`), Pin Spotlight (`⌘K`/`Ctrl+K`), Spotlight Shape (`⌘G`/`Ctrl+G`), Focus Stops (`⌘D`/`Ctrl+D`, `Tab`), Pen Size (`⌘[`/`⌘]`), and pinned hands (`⌘1..6`) without interrupting typing.
 - **Quick Phrases** — Configure reusable on-demand phrases in **Settings → Presentation** and stamp them with one click from the floating toolbar using the live mechanical typewriter.
 - **Click-Through / Interact Mode** — Hold `Option` / `Alt` (configurable) or double-tap **Shift** to pass clicks straight through to apps underneath.
 - **Floating Dark-Glass Toolbar** — Auto-reveals at the bottom center of the active display to switch pinned hands, pick ink colors, toggle Highlighter, Eraser, Hold, Spotlight, Undo/Redo, Clear, Boards, Quick Phrases, tap sounds, Settings, or exit.
@@ -32,12 +31,15 @@ TinyTypeHand is a cross-platform Rust screen pointer, annotation, and mechanical
 | Toggle pointer on / off | `Ctrl+Alt+H` (customizable) or click tray icon |
 | Tap | Left-click |
 | Draw freehand ink / highlighter | Click and drag |
-| Draw arrow | Hold `⌘` (macOS) / `Ctrl` (Linux & Windows) + drag |
-| Live typewriter | Just start typing while active |
+| Draw straight line / callout box | `Shift` + drag (straight line) · `Shift` + `⌘` / `Ctrl` + drag (box) · Pause mid-stroke for Smart Shapes |
+| Move a typed strip | Hold `⌘` (macOS) / `Ctrl` (Linux & Windows) + drag strip |
+| Spotlight Stage controls | `⌘L`/`Ctrl+L` toggle · Scroll resize · `Shift+Scroll` dim · `⌘G`/`Ctrl+G` shape · `⌘K`/`Ctrl+K` pin · `⌘D`/`Ctrl+D` drop stop · `Tab` / `⇧Tab` glide between stops |
+| Quick mode & style chords | `⌘H`/`Ctrl+H` Highlighter · `⌘P`/`Ctrl+P` Hold · `⌘E`/`Ctrl+E` Eraser · `⌘[`/`⌘]` Pen thickness · `⌘1..6`/`Ctrl+1..6` Pinned hands |
+| Live typewriter | Right-click empty space to arm (or start typing) · `Enter` new line, `⇧Enter` / `⌘Enter` (or `Shift+Enter` / `Ctrl+Enter`) pin strip, `Backspace` delete |
 | Delete single stroke or typed strip | Right-click on it (or use the Eraser tool) |
 | Undo / Redo | `⌘Z` / `⇧⌘Z` (macOS) · `Ctrl+Z` / `Ctrl+Shift+Z` (Linux & Windows) |
 | Save current board | `⌘S` (macOS) / `Ctrl+S` (Linux & Windows) or Boards tray |
-| Clear all ink & typed strips | `Ctrl+Alt+X` |
+| Clear all ink & typed strips | `Ctrl+Alt+X` (global) · `⌘⌫` (macOS) / `Ctrl+Backspace` (Windows) while active |
 | Pass clicks through (temporary) | Hold `Option` (macOS) / `Alt` (Linux & Windows) |
 | Toggle click-through lock | Double-tap `Shift` |
 | Cancel typing / Exit overlay | `Esc` |
@@ -74,11 +76,15 @@ cargo install --path .
 
 ### macOS & Windows
 
+On **Windows**, install the [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (MSVC toolchain) and [Rust](https://rustup.rs/), then run:
+
 ```sh
 git clone https://github.com/pfurcode/TinyTypeHand.git
 cd TinyTypeHand
 cargo run --release
 ```
+
+> **Windows packaging note:** When copying `target/release/tinytypehand.exe` to another folder, keep the `assets/` directory next to `tinytypehand.exe` so built-in hands, tray icons, and tap sounds are found automatically.
 
 ---
 
@@ -92,22 +98,30 @@ tinytypehand toggle                   # Turn pointer on or off
 tinytypehand on                       # Turn pointer on
 tinytypehand off                      # Turn pointer off
 tinytypehand clear                    # Clear on-screen ink and typed strips
-tinytypehand hold [on|off|toggle]     # Pin/hold drawings & typed text on screen
-tinytypehand spotlight [on|off|toggle]# Toggle cursor spotlight focus dimmer
-tinytypehand eraser [on|off|toggle]   # Toggle selective eraser mode
-tinytypehand undo                     # Undo last stroke or typed strip
-tinytypehand redo                     # Redo last undone annotation
-tinytypehand save-board [name]        # Save current annotations as a named board
-tinytypehand load-board <name>        # Restore a saved board
-tinytypehand delete-board <name>      # Delete a saved board
-tinytypehand style robot              # Switch to a hand (or 'laser') and turn on
-tinytypehand sound toggle             # Toggle tap sound (on | off | toggle)
-tinytypehand type "Hello, world!"     # Auto-type a phrase with typewriter animation
-tinytypehand settings                 # Open the Settings window
-tinytypehand tinytypehand://toggle    # URL-style command (tinyhand:// also supported)
+tinytypehand hold [on|off|toggle]          # Pin/hold drawings & typed text on screen
+tinytypehand spotlight [on|off|toggle]     # Toggle cursor spotlight focus dimmer
+tinytypehand spotlight-shape [circle|slit|rect|next] # Switch Spotlight Stage shape
+tinytypehand spotlight-pin [on|off|toggle] # Pin or unpin Spotlight in place
+tinytypehand add-stop [caption]            # Drop a numbered Focus Stop at cursor
+tinytypehand next-stop                     # Glide Spotlight to next Focus Stop
+tinytypehand prev-stop                     # Glide Spotlight to previous Focus Stop
+tinytypehand clear-stops                   # Clear all Focus Stops
+tinytypehand export-png [path]             # Export current ink & text as transparent PNG
+tinytypehand eraser [on|off|toggle]        # Toggle selective eraser mode
+tinytypehand click-through [on|off|toggle] # Toggle click-through / interact mode (alias: interact)
+tinytypehand undo                          # Undo last stroke or typed strip
+tinytypehand redo                          # Redo last undone annotation
+tinytypehand save-board [name]             # Save current annotations as a named board
+tinytypehand load-board <name>             # Restore a saved board
+tinytypehand delete-board <name>           # Delete a saved board
+tinytypehand style robot                   # Switch to a hand (or 'laser') and turn on
+tinytypehand sound [on|off|toggle]         # Toggle tap sound (default: toggle)
+tinytypehand type "Hello, world!"          # Auto-type a phrase with typewriter animation
+tinytypehand settings                      # Open the Settings window
+tinytypehand tinytypehand://toggle         # URL-style command (tinyhand:// also supported)
 ```
 
-Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and available `styles`) is mirrored to `state.json` inside the platform's local app-data directory (e.g. `~/.local/share/tinytypehand/state.json` on Linux, `~/Library/Application Support/dev.tinytypehand.TinyTypeHand/state.json` on macOS).
+Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and available `styles`) is mirrored to `state.json` inside the platform's local app-data directory (e.g. `~/.local/share/tinytypehand/state.json` on Linux, `~/Library/Application Support/dev.tinytypehand.TinyTypeHand/state.json` on macOS, `%LOCALAPPDATA%\tinytypehand\TinyTypeHand\data\state.json` on Windows).
 
 ---
 
@@ -116,8 +130,8 @@ Live state (including `active`, `style`, `soundOn`, `holdMode`, `spotlight`, and
 - **macOS**: Grant **Accessibility** permission when prompted so TinyTypeHand can intercept clicks (`CGEventTap`) and hide the system cursor cleanly.
 - **Linux (X11 / Wayland / Omarchy)**:
   - On **X11**, TinyTypeHand uses `XFixes` cursor hiding, `XShape` input pass-through, and pointer polling.
-  - On **Wayland** (including **Hyprland / Omarchy**), TinyTypeHand runs in best-effort overlay mode; you can also force XWayland with `WINIT_UNIX_BACKEND=x11 tinytypehand` if you want X11 input-shape behavior, and bind `tinytypehand toggle` / `tinytypehand clear` directly in your Hyprland `bindings.conf`.
-- **Windows**: Uses `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks and `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST` overlay windows.
+  - On **Wayland** (including **Hyprland / Omarchy**), TinyTypeHand supports native Wayland overlays and Hyprland IPC window placement (see [`hypr/tinytypehand.conf`](hypr/tinytypehand.conf) for ready-to-source window rules and `toggle` / `clear` / `click-through` keybinds); you can also force XWayland with `WINIT_UNIX_BACKEND=x11 tinytypehand` if you prefer X11 input-shape behavior.
+- **Windows**: Uses dynamically managed `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks (active only while the overlay is on), Per-Monitor DPI v2 coordinate scaling, DWM-transparent `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` overlays, theme-aware system tray icons, and a per-session single-instance guard. On European AltGr keyboards, AltGr typing works natively in the live typewriter.
 
 ---
 
