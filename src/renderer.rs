@@ -833,30 +833,13 @@ impl GpuContext {
             .find(|f| f.is_srgb() == prefer_srgb)
             .or_else(|| caps.formats.first().copied())
             .unwrap_or(fallback_format);
-        let default_alpha = caps
-            .alpha_modes
-            .first()
-            .copied()
-            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
-        let alpha_mode = if transparent {
-            // All overlay & egui shaders output premultiplied alpha. Avoid selecting
-            // `PostMultiplied`, which would double-premultiply alpha and create dark fringes.
-            if caps
-                .alpha_modes
-                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-            {
-                wgpu::CompositeAlphaMode::PreMultiplied
-            } else if caps
-                .alpha_modes
-                .contains(&wgpu::CompositeAlphaMode::Inherit)
-            {
-                wgpu::CompositeAlphaMode::Inherit
-            } else {
-                default_alpha
-            }
-        } else {
-            default_alpha
-        };
+        let alpha_mode = choose_surface_alpha_mode(&caps.alpha_modes, transparent);
+        if transparent {
+            log::info!(
+                "Configured transparent surface: format={format:?}, alpha_mode={alpha_mode:?} (supported={:?})",
+                caps.alpha_modes
+            );
+        }
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
         wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -877,6 +860,34 @@ impl GpuContext {
             desired_maximum_frame_latency: 1,
         }
     }
+}
+
+/// Chooses the surface composite alpha mode for transparent and opaque windows.
+///
+/// On macOS Metal, `wgpu-hal` only advertises `[Opaque, PostMultiplied]` and maps
+/// `PostMultiplied` to `CAMetalLayer.setOpaque(NO)`. Skipping `PostMultiplied` falls back
+/// to `Opaque`, turning the entire fullscreen overlay and toolbar solid black.
+fn choose_surface_alpha_mode(
+    supported: &[wgpu::CompositeAlphaMode],
+    transparent: bool,
+) -> wgpu::CompositeAlphaMode {
+    let default_alpha = supported
+        .first()
+        .copied()
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+    if !transparent {
+        return default_alpha;
+    }
+    for preferred in [
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::PostMultiplied,
+        wgpu::CompositeAlphaMode::Inherit,
+    ] {
+        if supported.contains(&preferred) {
+            return preferred;
+        }
+    }
+    default_alpha
 }
 
 const VB_MIN_CAPACITY: usize = 512;
@@ -4595,5 +4606,34 @@ mod tests {
         ink.extend(Point::new(80.0, 80.0));
         let fp_draw = ink_cache_fingerprint(&ink, now, None, [1440.0, 900.0], 2.0);
         assert_ne!(fp0, fp_draw);
+    }
+
+    #[test]
+    fn transparent_surface_alpha_mode_selects_non_opaque_on_metal_and_vulkan() {
+        use wgpu::CompositeAlphaMode as M;
+
+        // macOS Metal only advertises [Opaque, PostMultiplied]: transparent overlays MUST
+        // pick PostMultiplied so CAMetalLayer.setOpaque(NO) is set (never Opaque).
+        assert_eq!(
+            choose_surface_alpha_mode(&[M::Opaque, M::PostMultiplied], true),
+            M::PostMultiplied
+        );
+        // Vulkan/Wayland: prefer PreMultiplied when available.
+        assert_eq!(
+            choose_surface_alpha_mode(&[M::Opaque, M::PreMultiplied, M::PostMultiplied, M::Inherit], true),
+            M::PreMultiplied
+        );
+        // X11/Vulkan fallback when only Opaque + Inherit are exposed.
+        assert_eq!(
+            choose_surface_alpha_mode(&[M::Opaque, M::Inherit], true),
+            M::Inherit
+        );
+        // DX12 DWM fallback when only Opaque is exposed.
+        assert_eq!(choose_surface_alpha_mode(&[M::Opaque], true), M::Opaque);
+        // Non-transparent windows (Settings) always keep the default opaque mode.
+        assert_eq!(
+            choose_surface_alpha_mode(&[M::Opaque, M::PostMultiplied], false),
+            M::Opaque
+        );
     }
 }
