@@ -87,6 +87,8 @@ const K_VK_ANSI_3: i64 = 20;
 const K_VK_ANSI_4: i64 = 21;
 const K_VK_ANSI_6: i64 = 22;
 const K_VK_ANSI_5: i64 = 23;
+const K_VK_ANSI_7: i64 = 26;
+const K_VK_ANSI_8: i64 = 28;
 const K_VK_ANSI_RIGHT_BRACKET: i64 = 30;
 const K_VK_ANSI_LEFT_BRACKET: i64 = 33;
 const K_VK_ANSI_P: i64 = 35;
@@ -1091,6 +1093,8 @@ fn tap_callback_inner(
                     K_VK_ANSI_4 => Some(InputEvent::PickPinnedStyle(3)),
                     K_VK_ANSI_5 => Some(InputEvent::PickPinnedStyle(4)),
                     K_VK_ANSI_6 => Some(InputEvent::PickPinnedStyle(5)),
+                    K_VK_ANSI_7 => Some(InputEvent::PickPinnedStyle(6)),
+                    K_VK_ANSI_8 => Some(InputEvent::PickPinnedStyle(7)),
                     K_VK_ANSI_LEFT_BRACKET => Some(InputEvent::PenWidthStep(-1)),
                     K_VK_ANSI_RIGHT_BRACKET => Some(InputEvent::PenWidthStep(1)),
                     _ => None,

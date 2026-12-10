@@ -62,7 +62,7 @@ impl IntroHudUi {
             720.0
         };
         let w = base_w.min(cap).max(360.0);
-        let h = if w < 540.0 { 142.0 } else { 114.0 };
+        let h = if w < 540.0 { 164.0 } else { 148.0 };
         [w, h]
     }
 
@@ -752,30 +752,40 @@ mod tests {
         let mut hud = IntroHudUi::new();
         let ctx = egui::Context::default();
 
-        let sz = hud.desired_size_for_viewport(&snap, true, 1440.0);
-        assert!(sz[0] >= 360.0 && sz[1] >= 100.0);
+        for &(finished, has_perm, viewport_w) in &[
+            (false, true, 1440.0_f32),
+            (false, true, 460.0_f32),
+            (true, true, 1440.0_f32),
+            (true, false, 1440.0_f32),
+            (true, false, 460.0_f32),
+        ] {
+            let mut s = snap.clone();
+            s.finished = finished;
+            let sz = hud.desired_size_for_viewport(&s, has_perm, viewport_w);
+            assert!(sz[0] >= 360.0 && sz[1] >= 120.0);
 
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(sz[0], sz[1]))),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw, |ctx| {
-            let _ = hud.draw(ctx, &snap, &prefs, &mut store, true);
-        });
-        assert_eq!(hud.interactive_rects.len(), 1);
-        assert!(hud.interactive_rects[0].width() > 300.0);
-
-        // Also render the finale state without permission (macOS first-run layout).
-        let mut finale_snap = snap;
-        finale_snap.finished = true;
-        let sz2 = hud.desired_size_for_viewport(&finale_snap, false, 1440.0);
-        let raw2 = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(sz2[0], sz2[1]))),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw2, |ctx| {
-            let _ = hud.draw(ctx, &finale_snap, &prefs, &mut store, false);
-        });
-        assert_eq!(hud.interactive_rects.len(), 1);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(sz[0], sz[1]))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = hud.draw(ctx, &s, &prefs, &mut store, has_perm);
+            });
+            assert_eq!(hud.interactive_rects.len(), 1);
+            let card = hud.interactive_rects[0];
+            assert!(card.width() > 300.0);
+            assert!(
+                card.right() <= sz[0] + 0.5,
+                "Intro HUD clipped horizontally (finished={finished}, perm={has_perm}, vw={viewport_w}): card.right={} > {}",
+                card.right(),
+                sz[0]
+            );
+            assert!(
+                card.bottom() <= sz[1] + 0.5,
+                "Intro HUD clipped vertically (finished={finished}, perm={has_perm}, vw={viewport_w}): card.bottom={} > {}",
+                card.bottom(),
+                sz[1]
+            );
+        }
     }
 }

@@ -139,7 +139,7 @@ impl Default for ScreenInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     MouseDown { x: f64, y: f64 },
     MouseDragged { x: f64, y: f64 },
