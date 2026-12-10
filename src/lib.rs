@@ -5,6 +5,7 @@ pub mod automation;
 pub mod export;
 pub mod hotkeys;
 pub mod ink;
+pub mod intro;
 pub mod platform;
 pub mod pointer_style;
 pub mod preferences;

@@ -471,6 +471,8 @@ impl InputHook {
         self.active.store(active, Ordering::SeqCst);
     }
 
+    pub fn set_intro_escape_only(&self, _on: bool) {}
+
     pub fn set_click_through(&self, on: bool) {
         self.click_through.store(on, Ordering::SeqCst);
     }

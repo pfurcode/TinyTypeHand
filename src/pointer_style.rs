@@ -21,8 +21,8 @@ const MAX_DECODE_PIXELS: u64 = 64_000_000;
 const MAX_CUSTOM_HAND_DIMENSION: u32 = 2048;
 /// Default thumbnail pixel dimension used by Settings / Toolbar caches.
 const DEFAULT_THUMB_SIZE: u32 = 96;
-/// On-disk thumbnail cache header constants (`TTH1` + 40-byte header + raw RGBA payload).
-const THUMB_CACHE_MAGIC: [u8; 4] = *b"TTH1";
+/// On-disk thumbnail cache header constants (`TPY1` + 40-byte header + raw RGBA payload).
+const THUMB_CACHE_MAGIC: [u8; 4] = *b"TPY1";
 const THUMB_CACHE_VERSION: u32 = 1;
 const THUMB_CACHE_HEADER_BYTES: usize = 40;
 
@@ -724,7 +724,7 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
 }
 
 fn thumb_cache_path(dir: &Path, style_id: &str, size: u32) -> PathBuf {
-    dir.join(format!("{style_id}_{size}.tth"))
+    dir.join(format!("{style_id}_{size}.tpy"))
 }
 
 fn load_disk_thumbnail_from(
@@ -816,7 +816,7 @@ fn remove_disk_thumbnails_in(dir: &Path, style_id: &str) {
         let name = entry.file_name();
         let matches = name.to_str().is_some_and(|s| {
             s.strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(".tth"))
+                .and_then(|rest| rest.strip_suffix(".tpy"))
                 .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         });
         if matches {

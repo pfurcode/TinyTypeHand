@@ -527,6 +527,8 @@ pub struct Preferences {
     #[serde(default)]
     pub tutorial_seen: bool,
     #[serde(default)]
+    pub intro_seen: bool,
+    #[serde(default)]
     pub hold_annotations: bool,
     #[serde(default = "default_keep_annotations_on_hide")]
     pub keep_annotations_on_hide: bool,
@@ -556,6 +558,8 @@ pub struct Preferences {
     pub typewriter_scale: f32,
     #[serde(default)]
     pub hide_toolbar_from_capture: bool,
+    #[serde(default = "default_true")]
+    pub show_dock_icon: bool,
 }
 
 impl Default for Preferences {
@@ -587,6 +591,7 @@ impl Default for Preferences {
             selected_style: "lavender".into(),
             first_run_hint_shown: false,
             tutorial_seen: false,
+            intro_seen: false,
             hold_annotations: false,
             keep_annotations_on_hide: default_keep_annotations_on_hide(),
             spotlight_enabled: false,
@@ -602,6 +607,7 @@ impl Default for Preferences {
             smart_shapes: true,
             typewriter_scale: default_typewriter_scale(),
             hide_toolbar_from_capture: false,
+            show_dock_icon: true,
         }
     }
 }
@@ -794,9 +800,11 @@ impl Preferences {
     pub fn reset(&mut self) {
         let hint = self.first_run_hint_shown;
         let tutorial_seen = self.tutorial_seen;
+        let intro_seen = self.intro_seen;
         *self = Self::default();
         self.first_run_hint_shown = hint;
         self.tutorial_seen = tutorial_seen;
+        self.intro_seen = intro_seen;
     }
 }
 

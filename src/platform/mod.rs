@@ -18,6 +18,9 @@ use linux as imp;
 #[allow(dead_code)]
 pub mod hyprland;
 
+/// Embedded 512x512 macOS/cross-platform application icon PNG.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app_icon.png");
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -153,6 +156,7 @@ pub enum InputEvent {
     KeyBackspace,
     KeyEnter,
     KeyPin,
+    KeySelectAll,
     Undo,
     Redo,
     SaveBoard,
@@ -253,6 +257,24 @@ pub fn set_overlay_click_through(window: &winit::window::Window, click_through: 
 
 pub fn set_window_capture_excluded(window: &winit::window::Window, excluded: bool) {
     imp::set_window_capture_excluded(window, excluded)
+}
+
+/// Shows or hides Tappy's Dock icon on macOS and applies the custom app icon image.
+/// No-op on other platforms.
+pub fn set_dock_icon_visible(visible: bool) {
+    #[cfg(target_os = "macos")]
+    imp::set_dock_icon_visible(visible);
+    #[cfg(not(target_os = "macos"))]
+    let _ = visible;
+}
+
+/// Brings the floating Cinema Intro HUD to keyboard focus (including activating the app on macOS
+/// so Esc / Space / Enter work immediately without needing an extra focus click).
+pub fn focus_intro_window(window: &winit::window::Window) {
+    #[cfg(target_os = "macos")]
+    imp::focus_intro_window(window);
+    #[cfg(not(target_os = "macos"))]
+    window.focus_window();
 }
 
 pub fn set_toolbar_focusable(window: &winit::window::Window, focusable: bool) {

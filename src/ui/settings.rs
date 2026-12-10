@@ -107,6 +107,7 @@ pub enum SettingsAction {
     RemoveCustomHand(String),
     RequestPermission,
     StartPointing,
+    PlayIntro,
     MarkTutorialSeen,
     ResetAll,
 }
@@ -353,6 +354,9 @@ impl SettingsUi {
                                                 TutorialAction::JumpToPresentation => {
                                                     self.section = SettingsSection::Presentation;
                                                     self.reset_transient_state();
+                                                }
+                                                TutorialAction::PlayIntro => {
+                                                    actions.push(SettingsAction::PlayIntro);
                                                 }
                                                 TutorialAction::MarkSeen => {
                                                     actions.push(SettingsAction::MarkTutorialSeen);
@@ -2425,6 +2429,20 @@ impl SettingsUi {
                     },
                 );
             });
+            #[cfg(target_os = "macos")]
+            {
+                theme::card_divider(ui);
+                theme::setting_row(
+                    ui,
+                    "Show icon in Dock",
+                    Some("Display Tappy in the macOS Dock and Cmd+Tab switcher (turn off to stay menu-bar-only)"),
+                    |ui| {
+                        if theme::toggle_switch(ui, &mut prefs.show_dock_icon).changed() {
+                            actions.push(SettingsAction::PreferencesChanged);
+                        }
+                    },
+                );
+            }
         });
     }
 

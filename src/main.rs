@@ -32,6 +32,7 @@ USAGE:
   tappy load-board <name>                  Load a previously saved board
   tappy delete-board <name>                Delete a saved board
   tappy type <text>                        Type text live on screen with typewriter animation
+  tappy intro                              Play the live interactive capabilities showcase
   tappy settings                           Open the Settings window
   tappy tappy://...                        Run a URL automation command
 
@@ -325,7 +326,14 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        builder.with_activation_policy(ActivationPolicy::Accessory);
+        let show_dock = tappy::preferences::Preferences::load().show_dock_icon;
+        let policy = if show_dock {
+            ActivationPolicy::Regular
+        } else {
+            ActivationPolicy::Accessory
+        };
+        builder.with_activation_policy(policy);
+        builder.with_activate_ignoring_other_apps(false);
     }
 
     let event_loop = match builder.build() {
@@ -409,6 +417,11 @@ mod tests {
             parse_cli(&s(&["type", "--help", "me"])),
             CliAction::StartApp(Some(Command::Type("--help me".into())))
         );
+        assert_eq!(parse_cli(&s(&["intro"])), CliAction::StartApp(Some(Command::Intro)));
+        assert_eq!(
+            parse_cli(&s(&["tappy://intro"])),
+            CliAction::StartApp(Some(Command::Intro))
+        );
     }
 
     #[test]
@@ -450,6 +463,7 @@ mod tests {
             "load-board",
             "delete-board",
             "type <text>",
+            "intro",
             "settings",
             "--version",
             "--help",

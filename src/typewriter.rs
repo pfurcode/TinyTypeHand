@@ -271,6 +271,8 @@ pub struct TypeStrip {
     pub caret_flash_at: Instant,
     /// Visual scale multiplier (`0.65..=1.5`, default `1.0`).
     pub font_scale: f32,
+    /// Whether all text in this active typing strip is currently selected (`Cmd+A` / `Ctrl+A`).
+    pub selected_all: bool,
 }
 
 impl TypeStrip {
@@ -317,6 +319,7 @@ impl TypeStrip {
             caret_x: 0.0,
             caret_flash_at: now,
             font_scale: scale,
+            selected_all: false,
         }
     }
 
@@ -789,6 +792,7 @@ impl TypewriterOverlay {
                     pop_empty_tail = true;
                 } else {
                     last.phase = commit_phase;
+                    last.selected_all = false;
                     last.phase_started_at = now;
                     last.hold_elapsed = 0.0;
                     last.hold_duration = compute_hold_secs(last.glyphs.len());
@@ -834,6 +838,7 @@ impl TypewriterOverlay {
             None
         } else {
             last.phase = commit_phase;
+            last.selected_all = false;
             last.phase_started_at = now;
             last.hold_elapsed = 0.0;
             last.hold_duration = compute_hold_secs(last.glyphs.len());
@@ -1217,6 +1222,17 @@ impl TypewriterOverlay {
             return Vec::new();
         }
 
+        // Typing any printable character while all text is selected replaces the selection.
+        if let Some(strip) = self
+            .strips
+            .last_mut()
+            .filter(|s| s.phase == StripPhase::Typing && s.selected_all)
+        {
+            strip.glyphs.clear();
+            strip.selected_all = false;
+            strip.caret_x = 0.0;
+        }
+
         let sw = sanitize_screen_dim(screen_w, 1440.0);
         let cx = sanitize_f32(cursor_x, sw * 0.5);
         let cy = sanitize_f32(cursor_y, 450.0);
@@ -1427,12 +1443,38 @@ impl TypewriterOverlay {
         audio_events
     }
 
+    /// Selects all text in the currently active typing strip (`Cmd+A` / `Ctrl+A`).
+    /// Returns `true` if there was non-empty text to select.
+    pub fn select_all(&mut self, now: Instant) -> bool {
+        let Some(strip) = self
+            .strips
+            .last_mut()
+            .filter(|s| s.phase == StripPhase::Typing && !s.glyphs.is_empty())
+        else {
+            return false;
+        };
+        strip.selected_all = true;
+        strip.last_key_at = now;
+        strip.caret_flash_at = now;
+        true
+    }
+
     /// Deletes the last visible grapheme cluster (combining marks, variation selectors, and ZWJ
-    /// sequences together with their base character in a single backspace).
+    /// sequences together with their base character in a single backspace), or clears the entire
+    /// strip when all text is selected via `select_all`.
     pub fn backspace(&mut self, now: Instant) -> Option<TypewriterAudioEvent> {
         let strip = self.strips.last_mut()?;
         if strip.phase != StripPhase::Typing || strip.glyphs.is_empty() {
             return None;
+        }
+        if strip.selected_all {
+            strip.glyphs.clear();
+            strip.selected_all = false;
+            strip.caret_x = 0.0;
+            strip.last_key_at = now;
+            strip.caret_flash_at = now;
+            strip.recoil_vx += 210.0;
+            return Some(TypewriterAudioEvent::Zip);
         }
         let mut removed_any = false;
         loop {
@@ -1478,6 +1520,7 @@ impl TypewriterOverlay {
             return None;
         }
         strip.phase = commit_phase;
+        strip.selected_all = false;
         strip.phase_started_at = now;
         strip.hold_elapsed = 0.0;
         strip.hold_duration = compute_hold_secs(strip.glyphs.len());
@@ -1496,6 +1539,7 @@ impl TypewriterOverlay {
             .find(|s| s.phase != StripPhase::Exiting && !s.glyphs.is_empty())?;
         let was_typing = strip.phase == StripPhase::Typing;
         strip.phase = StripPhase::Pinned;
+        strip.selected_all = false;
         strip.phase_started_at = now;
         strip.hold_elapsed = 0.0;
         strip.recoil_vy -= 88.0;
@@ -1649,6 +1693,7 @@ impl TypewriterOverlay {
                     } else if idle >= 3.5 {
                         // Generous 3.5s thinking pause before auto-committing into Hold (or Pinned in hold_mode).
                         strip.phase = commit_phase;
+                        strip.selected_all = false;
                         strip.phase_started_at = now;
                         strip.hold_elapsed = 0.0;
                         strip.hold_duration = compute_hold_secs(strip.glyphs.len());
@@ -2316,5 +2361,47 @@ mod tests {
             assert!(((s2.anchor_x + s2.pad_x()) - 640.0).abs() < 0.01);
             assert!(((s2.anchor_y + s2.strip_height() * 0.5) - 360.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn select_all_highlights_clears_on_backspace_and_replaces_on_type() {
+        let t0 = Instant::now();
+        let mut tw = TypewriterOverlay::new();
+        let col = [0.5, 0.4, 1.0, 1.0];
+
+        // Nothing to select when empty or merely armed.
+        assert!(!tw.select_all(t0));
+        tw.right_click_at(300.0, 300.0, 1440.0, 900.0, col, t0);
+        assert!(!tw.select_all(t0));
+
+        // Type text, select all, then Backspace clears the whole strip while staying armed.
+        for ch in "Hello world".chars() {
+            tw.type_char(ch, 300.0, 300.0, 1440.0, col, t0);
+        }
+        assert!(tw.select_all(t0));
+        assert!(tw.strips()[0].selected_all);
+        let ev = tw.backspace(t0);
+        assert!(matches!(ev, Some(TypewriterAudioEvent::Zip)));
+        assert_eq!(tw.strips().len(), 1);
+        assert_eq!(tw.strips()[0].phase, StripPhase::Typing);
+        assert!(tw.strips()[0].glyphs.is_empty());
+        assert!(!tw.strips()[0].selected_all);
+
+        // Type new text, select all, then typing a character replaces the whole string.
+        for ch in "Old text".chars() {
+            tw.type_char(ch, 300.0, 300.0, 1440.0, col, t0);
+        }
+        assert!(tw.select_all(t0));
+        tw.type_char('N', 300.0, 300.0, 1440.0, col, t0);
+        tw.type_char('e', 300.0, 300.0, 1440.0, col, t0);
+        tw.type_char('w', 300.0, 300.0, 1440.0, col, t0);
+        assert_eq!(tw.strips()[0].text(), "New");
+        assert!(!tw.strips()[0].selected_all);
+
+        // Committing clears selection.
+        assert!(tw.select_all(t0));
+        assert!(tw.commit_line(t0).is_some());
+        assert!(!tw.strips()[0].selected_all);
+        assert!(!tw.select_all(t0));
     }
 }

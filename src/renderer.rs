@@ -3809,6 +3809,22 @@ fn tessellate_strip(
     let sf = atlas.scale_factor;
     let snap_px = |v: f32| (v * sf).round() / sf;
 
+    // 5c. Selection highlight pill behind all glyphs when Cmd+A / Ctrl+A is active.
+    if strip.selected_all && strip.phase == StripPhase::Typing && !strip.glyphs.is_empty() {
+        let sel_w = strip.visual_cell_units() * cell_adv + 10.0 * strip.font_scale;
+        let sel_x = text_start_x - 5.0 * strip.font_scale;
+        let sel_y = y + pad_y - 1.0 * strip.font_scale;
+        let sel_h = font_px + 4.0 * strip.font_scale;
+        push_rounded_rect_xform(
+            color_out,
+            [sel_x, sel_y, sel_w, sel_h],
+            7.0 * strip.font_scale,
+            [accent[0], accent[1], accent[2], 0.36 * strip_alpha],
+            0.0,
+            &xform,
+        );
+    }
+
     let mut running_glyph_x = 0.0_f32;
     for (idx, g) in strip.glyphs.iter().enumerate() {
         let cell_units = char_cell_width(g.ch);
@@ -4006,14 +4022,16 @@ fn tessellate_strip(
             }
         }
 
-        push_rounded_rect_xform(
-            color_out,
-            [cx_pos, cy_pos, 4.5, ch_h],
-            2.0,
-            [accent[0], accent[1], accent[2], blink * strip_alpha],
-            0.0,
-            &xform,
-        );
+        if !strip.selected_all {
+            push_rounded_rect_xform(
+                color_out,
+                [cx_pos, cy_pos, 4.5, ch_h],
+                2.0,
+                [accent[0], accent[1], accent[2], blink * strip_alpha],
+                0.0,
+                &xform,
+            );
+        }
 
         // Ultra-subtle typing-only micro-hint pill underneath (flips above if near bottom edge).
         if !strip.glyphs.is_empty() {

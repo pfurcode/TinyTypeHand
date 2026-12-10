@@ -96,6 +96,16 @@ fn sanitize_volume(volume: f32) -> f32 {
 
 enum AudioCmd {
     Play(TapSoundChoice),
+    PlayPitched {
+        choice: TapSoundChoice,
+        pitch: f32,
+        volume: f32,
+    },
+    PlayTuneNote {
+        freq_hz: f32,
+        duration_secs: f32,
+        volume: f32,
+    },
     PlayTypewriterKey { pitch: f32, volume: f32 },
     PlayTypewriterBell,
     PlayTypewriterZip,
@@ -142,6 +152,37 @@ impl TapSound {
 
     pub fn play(&self, choice: TapSoundChoice) {
         self.send_nonblocking(AudioCmd::Play(choice));
+    }
+
+    pub fn play_pitched(&self, choice: TapSoundChoice, pitch: f32, volume: f32) {
+        let vol = sanitize_volume(volume);
+        if vol <= 0.0 {
+            return;
+        }
+        let pitch = sanitize_pitch(pitch);
+        self.send_nonblocking(AudioCmd::PlayPitched {
+            choice,
+            pitch,
+            volume: vol,
+        });
+    }
+
+    pub fn play_tune_note(&self, freq_hz: f32, duration_secs: f32, volume: f32) {
+        let vol = sanitize_volume(volume);
+        if vol <= 0.0 || !freq_hz.is_finite() || freq_hz < 80.0 {
+            return;
+        }
+        let freq_hz = freq_hz.clamp(80.0, 4200.0);
+        let duration_secs = if duration_secs.is_finite() {
+            duration_secs.clamp(0.05, 1.2)
+        } else {
+            0.22
+        };
+        self.send_nonblocking(AudioCmd::PlayTuneNote {
+            freq_hz,
+            duration_secs,
+            volume: vol,
+        });
     }
 
     pub fn play_typewriter_key(&self, pitch: f32, volume: f32) {
@@ -555,6 +596,34 @@ fn audio_worker(rx: Receiver<AudioCmd>) {
                 };
                 manager.play_with(|handle| build_wav_sink(handle, &wav, 1.0, 1.0));
             }
+            AudioCmd::PlayPitched {
+                choice,
+                pitch,
+                volume,
+            } => {
+                let pitch = sanitize_pitch(pitch);
+                let volume = sanitize_volume(volume);
+                if volume <= 0.0 {
+                    continue;
+                }
+                let Some(wav) = buffers.get(&choice).cloned() else {
+                    continue;
+                };
+                manager.play_with(|handle| build_wav_sink(handle, &wav, pitch, volume));
+            }
+            AudioCmd::PlayTuneNote {
+                freq_hz,
+                duration_secs,
+                volume,
+            } => {
+                let volume = sanitize_volume(volume);
+                if volume <= 0.0 || !freq_hz.is_finite() {
+                    continue;
+                }
+                manager.play_with(|handle| {
+                    build_source_sink(handle, TuneNote::new(freq_hz, duration_secs, volume))
+                });
+            }
             AudioCmd::PlayTypewriterKey { pitch, volume } => {
                 let pitch = sanitize_pitch(pitch);
                 let volume = sanitize_volume(volume);
@@ -690,6 +759,91 @@ impl Source for TypewriterKeyClick {
     }
     fn total_duration(&self) -> Option<Duration> {
         Some(Duration::from_millis(45))
+    }
+}
+
+/// Synthesizes a bright, joyful marimba/kalimba pluck note for catchy intro melodies.
+struct TuneNote {
+    sample_idx: u32,
+    total_samples: u32,
+    sample_rate: u32,
+    freq_hz: f32,
+    volume: f32,
+}
+
+impl TuneNote {
+    fn new(freq_hz: f32, duration_secs: f32, volume: f32) -> Self {
+        let sample_rate = 44_100;
+        let dur = if duration_secs.is_finite() {
+            duration_secs.clamp(0.05, 1.2)
+        } else {
+            0.22
+        };
+        let freq = if freq_hz.is_finite() {
+            freq_hz.clamp(80.0, 4200.0)
+        } else {
+            523.25
+        };
+        Self {
+            sample_idx: 0,
+            total_samples: (sample_rate as f32 * dur) as u32,
+            sample_rate,
+            freq_hz: freq,
+            volume: sanitize_volume(volume),
+        }
+    }
+}
+
+impl Iterator for TuneNote {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.sample_idx >= self.total_samples {
+            return None;
+        }
+        let idx = self.sample_idx;
+        let t = idx as f32 / self.sample_rate as f32;
+        self.sample_idx += 1;
+
+        let tau = std::f32::consts::TAU;
+        let attack = (t / 0.004).min(1.0);
+        // Warm fundamental + crisp 2nd/3rd/4th marimba overtones that bloom and decay playfully.
+        let env_fund = (-t * 7.8).exp();
+        let env_h2 = (-t * 16.0).exp();
+        let env_h3 = (-t * 28.0).exp();
+        let mallet = (-t * 95.0).exp() * (tau * self.freq_hz * 4.0 * t).sin() * 0.16;
+
+        let wave = (tau * self.freq_hz * t).sin() * 0.66 * env_fund
+            + (tau * self.freq_hz * 2.0 * t).sin() * 0.24 * env_h2
+            + (tau * self.freq_hz * 3.0 * t).sin() * 0.10 * env_h3
+            + mallet;
+
+        let tail_samples = (self.sample_rate as f32 * 0.015) as u32;
+        let remaining = self.total_samples - idx;
+        let release = if remaining < tail_samples {
+            remaining as f32 / tail_samples as f32
+        } else {
+            1.0
+        };
+
+        Some((wave * attack * release * 0.30 * self.volume).clamp(-0.95, 0.95))
+    }
+}
+
+impl Source for TuneNote {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        1
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(Duration::from_secs_f64(
+            self.total_samples as f64 / self.sample_rate as f64,
+        ))
     }
 }
 
@@ -976,6 +1130,17 @@ mod tests {
         assert_eq!(retry_backoff_for_failures(2), Duration::from_secs(4));
         assert_eq!(retry_backoff_for_failures(3), Duration::from_secs(8));
         assert_eq!(retry_backoff_for_failures(4), Duration::from_secs(15));
+        assert_eq!(retry_backoff_for_failures(15), Duration::from_secs(15));
         assert_eq!(retry_backoff_for_failures(100), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn tune_note_is_bounded_non_silent_and_click_free() {
+        let samples: Vec<f32> = TuneNote::new(523.25, 0.24, 0.9).collect();
+        assert!(!samples.is_empty());
+        let peak = samples.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        assert!(peak > 0.05 && peak <= 0.95, "unexpected peak={peak}");
+        assert!(samples.iter().all(|s| s.is_finite()));
+        assert!(samples.last().copied().unwrap().abs() < 0.02);
     }
 }

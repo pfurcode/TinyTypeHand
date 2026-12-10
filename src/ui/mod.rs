@@ -1,3 +1,4 @@
+pub mod intro_hud;
 pub mod settings;
 pub mod theme;
 pub mod toolbar;

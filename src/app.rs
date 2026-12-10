@@ -4,6 +4,7 @@ use crate::automation::{Automation, Command};
 use crate::export;
 use crate::hotkeys::{HotKeyAction, HotKeyController};
 use crate::ink::{snap_straight_endpoint, InkCanvas, Point, TapRipple};
+use crate::intro::{IntroAudioCue, IntroShowcase, INTRO_CHAPTERS, INTRO_PREWARM_STYLES};
 use crate::platform::{self, InputEvent, InputHook, Rect, ScreenInfo};
 use crate::pointer_style::AssetStore;
 use crate::preferences::{
@@ -13,8 +14,9 @@ use crate::preferences::{
 use crate::renderer::{EguiWindow, GpuContext, OverlayRenderer, PresentationVisuals};
 use crate::scene::{BoardSnapshot, BoardStore, HistoryAction, SavedStrip, UndoHistory};
 use crate::spotlight::{SpotlightController, SpotlightShape};
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{TrayAction, TrayController, TrayMenuState};
 use crate::typewriter::{StripPhase, TypewriterAudioEvent, TypewriterFrame, TypewriterOverlay};
+use crate::ui::intro_hud::{IntroHudAction, IntroHudUi};
 use crate::ui::settings::{SettingsAction, SettingsSection, SettingsUi};
 use crate::ui::toolbar::{ToolbarAction, ToolbarState, ToolbarUi};
 use std::collections::HashMap;
@@ -55,6 +57,13 @@ enum EscapeAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntroOutcome {
+    Dismiss,
+    StartPointing,
+    OpenGuide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseDownAction {
     Ignore,
     StartEraser,
@@ -73,11 +82,9 @@ struct AutomationStateKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrayStateKey {
-    active: bool,
-    click_through: bool,
-    hold_mode: bool,
-    spotlight: bool,
+    menu_state: TrayMenuState,
     sound_on: bool,
+    double_shift_click_through: bool,
     toggle_shortcut: Shortcut,
     clear_shortcut: Shortcut,
 }
@@ -163,8 +170,7 @@ fn default_export_dir() -> Option<PathBuf> {
 }
 
 fn load_app_window_icon() -> Option<WindowIcon> {
-    let path = AssetStore::find_asset_path("hand_lavender.png")?;
-    let img = image::open(path).ok()?.to_rgba8();
+    let img = image::load_from_memory(platform::APP_ICON_PNG).ok()?.to_rgba8();
     let resized = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Lanczos3);
     let (w, h) = resized.dimensions();
     WindowIcon::from_rgba(resized.into_raw(), w, h).ok()
@@ -412,6 +418,11 @@ pub struct TappyApp {
     settings_window: Option<EguiWindow>,
     settings_ui: SettingsUi,
     settings_visible: bool,
+    intro: Option<IntroShowcase>,
+    intro_hud_ui: IntroHudUi,
+    intro_last_frame: Instant,
+    intro_last_hud_redraw: Instant,
+    intro_hud_last_finished: bool,
     pending_export_png: bool,
     pending_import_hand_name: Option<String>,
     gpu_recovery_needed: bool,
@@ -465,6 +476,7 @@ pub struct TappyApp {
     registered_shortcuts: (Shortcut, Shortcut),
     last_automation_state: Option<AutomationStateKey>,
     last_tray_state: Option<TrayStateKey>,
+    applied_dock_icon_visible: Option<bool>,
     #[cfg(target_os = "linux")]
     wayland_input: WaylandInputState,
     startup_command: Option<Command>,
@@ -539,6 +551,11 @@ impl TappyApp {
             settings_window: None,
             settings_ui: SettingsUi::new(),
             settings_visible: false,
+            intro: None,
+            intro_hud_ui: IntroHudUi::new(),
+            intro_last_frame: now,
+            intro_last_hud_redraw: now,
+            intro_hud_last_finished: false,
             pending_export_png: false,
             pending_import_hand_name: None,
             gpu_recovery_needed: false,
@@ -590,6 +607,7 @@ impl TappyApp {
             registered_shortcuts,
             last_automation_state: None,
             last_tray_state: None,
+            applied_dock_icon_visible: None,
             #[cfg(target_os = "linux")]
             wayland_input: WaylandInputState::default(),
             startup_command,
@@ -698,6 +716,7 @@ impl TappyApp {
         if self.should_preserve_annotations() {
             self.autosave_dirty_since.get_or_insert_with(Instant::now);
         }
+        self.sync_tray_state();
     }
 
     fn flush_autosave_now(&mut self) {
@@ -738,6 +757,10 @@ impl TappyApp {
                 &tb.window,
                 self.prefs.hide_toolbar_from_capture,
             );
+        }
+        if self.applied_dock_icon_visible != Some(self.prefs.show_dock_icon) {
+            platform::set_dock_icon_visible(self.prefs.show_dock_icon);
+            self.applied_dock_icon_visible = Some(self.prefs.show_dock_icon);
         }
         self.input_hook.set_interact_key(self.prefs.interact_key);
         self.input_hook
@@ -1172,6 +1195,7 @@ impl TappyApp {
             "Eraser OFF"
         });
         self.toolbar_dirty = true;
+        self.sync_tray_state();
     }
 
     fn set_highlighter(&mut self, on: bool) {
@@ -1187,6 +1211,7 @@ impl TappyApp {
         }
         self.show_toast(if on { "Highlighter ON" } else { "Pen mode" });
         self.toolbar_dirty = true;
+        self.sync_tray_state();
     }
 
     fn clear_all_annotations(&mut self) {
@@ -1222,6 +1247,7 @@ impl TappyApp {
         }
         self.overlay_dirty = true;
         self.show_toast("Cleared all annotations");
+        self.sync_tray_state();
     }
 
     fn perform_undo(&mut self) {
@@ -1418,26 +1444,36 @@ impl TappyApp {
             self.last_automation_state = Some(auto_key);
         }
 
-        if let Some(ref tray) = self.tray {
-            let tray_key = TrayStateKey {
-                active: self.active,
-                click_through: self.click_through,
-                hold_mode: self.hold_mode,
-                spotlight: self.spotlight.enabled,
-                sound_on,
-                toggle_shortcut: self.prefs.toggle_shortcut.clone(),
-                clear_shortcut: self.prefs.clear_shortcut.clone(),
-            };
-            if self.last_tray_state.as_ref() != Some(&tray_key) {
-                tray.update_state(
-                    self.active,
-                    self.click_through,
-                    self.hold_mode,
-                    self.spotlight.enabled,
-                    &self.prefs,
-                );
-                self.last_tray_state = Some(tray_key);
-            }
+        self.sync_tray_state();
+    }
+
+    fn sync_tray_state(&mut self) {
+        let Some(ref tray) = self.tray else {
+            return;
+        };
+        let sound_on = self.prefs.sound_enabled_for(&self.prefs.selected_style);
+        let menu_state = TrayMenuState {
+            active: self.active,
+            click_through: self.click_through,
+            hold_mode: self.hold_mode,
+            eraser_active: self.eraser_active,
+            spotlight_mode: self.spotlight.enabled,
+            spotlight_pinned: self.spotlight.pinned,
+            spotlight_shape: self.spotlight.shape,
+            has_focus_stops: !self.spotlight.stops().is_empty(),
+            can_undo: self.undo_history.can_undo(),
+            can_redo: self.undo_history.can_redo(),
+        };
+        let tray_key = TrayStateKey {
+            menu_state,
+            sound_on,
+            double_shift_click_through: self.prefs.double_shift_click_through,
+            toggle_shortcut: self.prefs.toggle_shortcut.clone(),
+            clear_shortcut: self.prefs.clear_shortcut.clone(),
+        };
+        if self.last_tray_state.as_ref() != Some(&tray_key) {
+            tray.update_state(menu_state, &self.prefs);
+            self.last_tray_state = Some(tray_key);
         }
     }
 
@@ -1466,6 +1502,7 @@ impl TappyApp {
         // Clear egui TextureHandles bound to the dropped EguiWindow's Context so recreating the
         // toolbar re-uploads thumbnails cleanly.
         self.toolbar_ui.thumbs.clear();
+        self.intro_hud_ui.thumbs.clear();
         self.toolbar_focusable = false;
         self.toolbar_place_retries = 0;
         self.next_toolbar_place_check = None;
@@ -1718,6 +1755,11 @@ impl TappyApp {
         let attrs = attrs
             .with_inner_size(LogicalSize::new(rect.width, rect.height))
             .with_position(LogicalPosition::new(rect.x, rect.y));
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true)
+        };
         #[cfg(target_os = "linux")]
         let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -1791,11 +1833,13 @@ impl TappyApp {
     }
 
     fn open_tutorial(&mut self, event_loop: &ActiveEventLoop) {
+        self.stop_intro(true);
         self.settings_ui.open_section(SettingsSection::Tutorial);
         self.open_settings(event_loop);
     }
 
     fn open_settings(&mut self, event_loop: &ActiveEventLoop) {
+        self.stop_intro(true);
         self.deactivate(true);
         #[cfg(target_os = "linux")]
         if platform::hyprland::is_hyprland() {
@@ -1862,6 +1906,9 @@ impl TappyApp {
     }
 
     fn activate(&mut self, event_loop: &ActiveEventLoop) {
+        if self.intro.is_some() {
+            self.stop_intro(true);
+        }
         if self.active {
             return;
         }
@@ -2027,7 +2074,599 @@ impl TappyApp {
         self.write_state();
     }
 
+    fn start_intro(&mut self, event_loop: &ActiveEventLoop) {
+        if self.active {
+            self.deactivate(false);
+        }
+        if self.settings_visible {
+            self.close_settings_window();
+        }
+        #[cfg(target_os = "linux")]
+        if platform::hyprland::is_hyprland() {
+            platform::hyprland::ensure_runtime_window_rules();
+        }
+        self.ensure_overlay_window(event_loop);
+        self.ensure_toolbar_window(event_loop);
+
+        let (cx, cy) = platform::cursor_position();
+        let screen = platform::active_screen_for_cursor(cx, cy);
+        self.current_screen = screen;
+        self.refresh_target_frame_period();
+
+        // Prewarm the showcase hand textures on the GPU so style swaps run at silky 120 Hz.
+        if let (Some(ref gpu), Some(ref mut renderer)) = (&self.gpu, &mut self.overlay_renderer) {
+            for &style_id in INTRO_PREWARM_STYLES {
+                if let Some(asset) = self.assets.get_hand(style_id) {
+                    renderer.ensure_hand_texture(gpu, style_id, asset);
+                }
+            }
+        }
+
+        let muted = !self.prefs.hand_sound;
+        if !muted {
+            self.audio.warm();
+        }
+
+        let now = Instant::now();
+        let (sw, sh) = self.logical_screen_size();
+        self.intro = Some(IntroShowcase::new(sw, sh, muted, now));
+        self.intro_last_frame = now;
+        self.intro_last_hud_redraw = now;
+        self.intro_hud_last_finished = false;
+        self.overlay_occluded = false;
+        self.overlay_dirty = true;
+        self.toolbar_dirty = true;
+
+        // Show fullscreen overlay as click-through so the user's real OS cursor stays free.
+        if let Some(ref win) = self.overlay_window {
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = win.request_inner_size(LogicalSize::new(
+                    screen.frame.width,
+                    screen.frame.height,
+                ));
+                win.set_outer_position(LogicalPosition::new(screen.frame.x, screen.frame.y));
+            }
+            win.set_visible(true);
+            platform::configure_overlay_window(win);
+            platform::position_overlay_window(win, screen.frame);
+            platform::set_overlay_click_through(win, true);
+            if platform::is_wayland() {
+                win.set_cursor_visible(true);
+            }
+            win.request_redraw();
+        }
+
+        // Size & show the bottom-center floating Cinema HUD (interactive + focusable for Esc/Space).
+        self.update_intro_hud_layout();
+        self.toolbar_visible = true;
+        self.toolbar_focusable = true;
+        if let Some(ref tb) = self.toolbar_window {
+            platform::set_toolbar_focusable(&tb.window, true);
+            platform::set_toolbar_click_through(&tb.window, false);
+            tb.window.set_visible(true);
+            platform::configure_toolbar_window(&tb.window);
+            #[cfg(target_os = "macos")]
+            tb.window.set_outer_position(LogicalPosition::new(
+                self.toolbar_rect.x,
+                self.toolbar_rect.y,
+            ));
+            platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+            platform::set_window_capture_excluded(&tb.window, false);
+            self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+            self.next_toolbar_place_check = None;
+            platform::focus_intro_window(&tb.window);
+            tb.window.request_redraw();
+        }
+        while self.input_hook.try_recv().is_some() {}
+        if self.input_hook.install() {
+            self.input_hook.set_intro_escape_only(true);
+        }
+        self.arm_hyprland_overlay_sync(false);
+        self.raise_toolbar_above_overlay_if_visible();
+    }
+
+    fn update_intro_hud_layout(&mut self) {
+        let Some(ref intro) = self.intro else { return };
+        let snap = intro.hud_snapshot();
+        let has_perm = platform::has_input_permission();
+        let work = platform::active_work_area(self.current_screen);
+        let coord_scale = self.coord_scale();
+        let max_w = ((work.width / coord_scale) as f32 - 24.0).max(360.0);
+        let [tw, th] = self
+            .intro_hud_ui
+            .desired_size_for_viewport(&snap, has_perm, max_w);
+        let new_rect = compute_toolbar_rect_scaled(work, tw as f64, th as f64, coord_scale);
+        let changed = (new_rect.x - self.toolbar_rect.x).abs() > 1.0
+            || (new_rect.y - self.toolbar_rect.y).abs() > 1.0
+            || (new_rect.width - self.toolbar_rect.width).abs() > 1.0
+            || (new_rect.height - self.toolbar_rect.height).abs() > 1.0;
+        if changed {
+            self.toolbar_rect = new_rect;
+            self.toolbar_dirty = true;
+            if let Some(ref tb) = self.toolbar_window {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = tb
+                        .window
+                        .request_inner_size(LogicalSize::new(new_rect.width, new_rect.height));
+                    tb.window
+                        .set_outer_position(LogicalPosition::new(new_rect.x, new_rect.y));
+                }
+                platform::position_toolbar_window(&tb.window, new_rect);
+                self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
+                self.next_toolbar_place_check = None;
+            }
+        }
+    }
+
+    fn stop_intro(&mut self, mark_seen: bool) {
+        if self.intro.take().is_none() {
+            return;
+        }
+        if mark_seen && !self.prefs.intro_seen {
+            self.prefs.intro_seen = true;
+            self.prefs.save();
+        }
+        self.intro_hud_ui.interactive_rects.clear();
+        self.input_hook.set_intro_escape_only(false);
+        while self.input_hook.try_recv().is_some() {}
+        self.toolbar_visible = false;
+        self.toolbar_focusable = false;
+        self.toolbar_repaint_at = None;
+        self.toolbar_place_retries = 0;
+        self.next_toolbar_place_check = None;
+        platform::set_high_res_timer(false);
+        self.audio.hint_idle();
+
+        if platform::is_wayland() {
+            self.destroy_toolbar_window(false);
+            self.destroy_overlay_window();
+        } else {
+            if let Some(ref win) = self.overlay_window {
+                platform::set_overlay_click_through(win, false);
+                win.set_visible(false);
+                platform::release_hidden_window_input(win);
+            }
+            if let Some(ref tb) = self.toolbar_window {
+                platform::set_toolbar_focusable(&tb.window, false);
+                platform::set_toolbar_click_through(&tb.window, true);
+                tb.window.set_visible(false);
+                platform::release_hidden_window_input(&tb.window);
+            }
+        }
+        self.toolbar_dirty = true;
+    }
+
+    fn finish_intro_with_outcome(&mut self, outcome: IntroOutcome, event_loop: &ActiveEventLoop) {
+        match outcome {
+            IntroOutcome::Dismiss => {
+                self.stop_intro(true);
+            }
+            IntroOutcome::StartPointing => {
+                if !self.prefs.tutorial_seen {
+                    self.prefs.tutorial_seen = true;
+                }
+                self.stop_intro(true);
+                self.prefs.save();
+                self.activate(event_loop);
+            }
+            IntroOutcome::OpenGuide => {
+                self.stop_intro(true);
+                self.open_tutorial(event_loop);
+            }
+        }
+    }
+
+    fn play_intro_audio_cue(&self, cue: IntroAudioCue) {
+        match cue {
+            IntroAudioCue::Tap(choice) => self.audio.play(choice),
+            IntroAudioCue::TapPitched {
+                choice,
+                pitch,
+                volume,
+            } => self.audio.play_pitched(choice, pitch, volume),
+            IntroAudioCue::TuneNote {
+                freq_hz,
+                duration,
+                volume,
+            } => self.audio.play_tune_note(freq_hz, duration, volume),
+            IntroAudioCue::Typewriter(TypewriterAudioEvent::Key { pitch, volume }) => {
+                self.audio.play_typewriter_key(pitch, volume);
+            }
+            IntroAudioCue::Typewriter(TypewriterAudioEvent::Bell) => {
+                self.audio.play_typewriter_bell();
+            }
+            IntroAudioCue::Typewriter(TypewriterAudioEvent::Zip) => {
+                self.audio.play_typewriter_zip();
+            }
+            IntroAudioCue::SnapChime => {
+                self.audio.play_typewriter_key(1.26, 0.62);
+            }
+        }
+    }
+
+    fn tick_intro(&mut self, event_loop: &ActiveEventLoop) -> FramePacing {
+        let mut escape_pressed = false;
+        while let Some(ev) = self.input_hook.try_recv() {
+            if matches!(ev, InputEvent::EscapePressed) {
+                escape_pressed = true;
+            }
+        }
+        if escape_pressed
+            || self
+                .intro
+                .as_ref()
+                .is_some_and(IntroShowcase::should_auto_close)
+        {
+            self.finish_intro_with_outcome(IntroOutcome::Dismiss, event_loop);
+            return FramePacing {
+                request_overlay_redraw: false,
+                wait_interval: INACTIVE_INTERVAL,
+            };
+        }
+        let Some(ref intro) = self.intro else {
+            return FramePacing {
+                request_overlay_redraw: false,
+                wait_interval: INACTIVE_INTERVAL,
+            };
+        };
+        let now = Instant::now();
+        let finished = intro.is_finished();
+        let paused = intro.is_paused();
+        if finished != self.intro_hud_last_finished {
+            self.intro_hud_last_finished = finished;
+            self.update_intro_hud_layout();
+            self.toolbar_dirty = true;
+        }
+
+        let target_period = self.target_frame_period();
+        let is_fifo = self.overlay_renderer.as_ref().is_some_and(|r| r.is_fifo());
+        let animating = !paused;
+        platform::set_high_res_timer(animating && !self.overlay_occluded);
+
+        let pacing = apply_occlusion_gating(
+            compute_frame_pacing_for_period(
+                true,
+                animating,
+                is_fifo,
+                self.overlay_dirty,
+                platform::is_wayland(),
+                self.intro_last_frame.elapsed(),
+                target_period,
+            ),
+            self.overlay_occluded,
+        );
+        if pacing.request_overlay_redraw {
+            if let Some(ref win) = self.overlay_window {
+                win.request_redraw();
+            }
+        }
+
+        // Smoothly repaint the Cinema HUD (~30 Hz while playing for the progress bar, and
+        // periodically on finale when waiting for macOS Accessibility permission to be granted).
+        let hud_periodic = (!finished
+            && !paused
+            && self.intro_last_hud_redraw.elapsed() >= Duration::from_millis(33))
+            || (finished
+                && !platform::has_input_permission()
+                && self.intro_last_hud_redraw.elapsed() >= Duration::from_millis(500));
+        if self.toolbar_visible && (self.toolbar_dirty || hud_periodic) {
+            self.toolbar_dirty = false;
+            self.intro_last_hud_redraw = now;
+            if let Some(ref tb) = self.toolbar_window {
+                tb.window.request_redraw();
+            }
+        }
+        pacing
+    }
+
+    fn render_overlay_intro(&mut self) {
+        if self.overlay_occluded {
+            self.overlay_dirty = false;
+            return;
+        }
+        let phys = self
+            .overlay_window
+            .as_ref()
+            .map(|w| w.inner_size())
+            .unwrap_or_default();
+        if phys.width == 0 || phys.height == 0 {
+            self.overlay_dirty = false;
+            return;
+        }
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.intro_last_frame)
+            .as_secs_f32()
+            .clamp(0.0005, 0.05);
+        self.intro_last_frame = now;
+        self.overlay_dirty = false;
+
+        let scale_factor = self
+            .overlay_window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(self.current_screen.scale_factor as f32)
+            .clamp(1.0, 4.0);
+        let (sw, sh) = (
+            (phys.width as f32 / scale_factor).max(1.0),
+            (phys.height as f32 / scale_factor).max(1.0),
+        );
+
+        let cues = {
+            let Some(ref mut intro) = self.intro else {
+                return;
+            };
+            intro.step(dt, sw, sh, now)
+        };
+        for cue in cues {
+            self.play_intro_audio_cue(cue);
+        }
+
+        let (Some(ref mut intro), Some(ref gpu), Some(ref mut renderer)) =
+            (&mut self.intro, &self.gpu, &mut self.overlay_renderer)
+        else {
+            return;
+        };
+
+        let spot = intro.spotlight_render;
+        renderer.set_presentation_visuals(PresentationVisuals {
+            spotlight_enabled: spot.visible,
+            spotlight_shape: spot.shape,
+            spotlight_radius: spot.radius,
+            spotlight_half_size: spot.half_size,
+            spotlight_feather: spot.feather,
+            spotlight_dim_opacity: spot.dim_opacity,
+            spotlight_rim_opacity: spot.rim_opacity,
+            spotlight_pinned: spot.pinned,
+            spotlight_center: spot.center,
+            eraser_active: false,
+            eraser_radius: 22.0,
+            eraser_pos: [intro.cursor.0, intro.cursor.1],
+            hovered_stroke_index: None,
+            hold_indicator_active: false,
+        });
+
+        let style_id = intro.style_id.as_str();
+        let effective_style = if style_id == "laser" {
+            "laser"
+        } else if self.assets.get_hand(style_id).is_some() {
+            style_id
+        } else {
+            "lavender"
+        };
+        let hand_asset = if effective_style == "laser" {
+            None
+        } else {
+            self.assets.get_hand(effective_style)
+        };
+        let (lx, ly) = intro.cursor;
+        let stops = intro.spotlight.stops();
+        let active_stop = intro.spotlight.active_stop_index();
+        let presented = if let Some(asset) = hand_asset {
+            renderer.ensure_hand_texture(gpu, effective_style, asset);
+            let pose = intro.physics.compute_hand_pose(
+                lx,
+                ly,
+                sw,
+                sh,
+                self.prefs.pointer_size,
+                self.prefs.show_shadow,
+                false,
+                &asset.metrics,
+                dt,
+            );
+            renderer.render(
+                gpu,
+                (phys.width, phys.height),
+                sw,
+                sh,
+                scale_factor,
+                &intro.ink,
+                &intro.typewriter,
+                &intro.tap_ripples,
+                stops,
+                active_stop,
+                Some((&pose, asset)),
+                None,
+                false,
+            )
+        } else {
+            let laser = intro
+                .physics
+                .compute_laser_pose(lx, ly, sw, sh, self.prefs.pointer_size, dt);
+            renderer.render(
+                gpu,
+                (phys.width, phys.height),
+                sw,
+                sh,
+                scale_factor,
+                &intro.ink,
+                &intro.typewriter,
+                &intro.tap_ripples,
+                stops,
+                active_stop,
+                None,
+                Some(&laser),
+                false,
+            )
+        };
+        if !presented {
+            self.overlay_dirty = true;
+        }
+    }
+
+    fn render_intro_hud(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(snap) = self.intro.as_ref().map(IntroShowcase::hud_snapshot) else {
+            return;
+        };
+        let has_perm = platform::has_input_permission();
+        let mut actions = Vec::new();
+        {
+            let (Some(ref gpu), Some(ref mut tb)) = (&self.gpu, &mut self.toolbar_window) else {
+                return;
+            };
+            let prefs = &self.prefs;
+            let assets = &mut self.assets;
+            let hud = &mut self.intro_hud_ui;
+            let _ = tb.render_with_delay(gpu, |ctx| {
+                actions = hud.draw(ctx, &snap, prefs, assets, has_perm);
+            });
+        }
+        if self.toolbar_place_retries > 0 {
+            let now = Instant::now();
+            if self.next_toolbar_place_check.is_none_or(|at| now >= at) {
+                if platform::toolbar_window_placed(self.toolbar_rect) {
+                    self.toolbar_place_retries = 0;
+                    self.next_toolbar_place_check = None;
+                    self.raise_toolbar_above_overlay_if_visible();
+                } else {
+                    self.toolbar_place_retries -= 1;
+                    if let Some(ref tb) = self.toolbar_window {
+                        platform::position_toolbar_window(&tb.window, self.toolbar_rect);
+                    }
+                    self.next_toolbar_place_check = now.checked_add(PLACE_RETRY_INTERVAL);
+                }
+            }
+        }
+
+        let (sw, sh) = self.logical_screen_size();
+        let now = Instant::now();
+        for action in actions {
+            match action {
+                IntroHudAction::TogglePause => {
+                    if let Some(ref mut intro) = self.intro {
+                        intro.toggle_pause();
+                        self.toolbar_dirty = true;
+                        self.overlay_dirty = true;
+                    }
+                }
+                IntroHudAction::ToggleMute => {
+                    if let Some(ref mut intro) = self.intro {
+                        intro.toggle_mute();
+                        self.toolbar_dirty = true;
+                    }
+                }
+                IntroHudAction::SeekChapter(idx) => {
+                    if let Some(ref mut intro) = self.intro {
+                        intro.seek_to_chapter(idx, sw, sh, now);
+                        self.intro_hud_last_finished = false;
+                        self.intro_last_frame = now;
+                        self.overlay_dirty = true;
+                        self.toolbar_dirty = true;
+                    }
+                    self.update_intro_hud_layout();
+                }
+                IntroHudAction::Replay => {
+                    if let Some(ref mut intro) = self.intro {
+                        intro.replay(sw, sh, now);
+                        self.intro_hud_last_finished = false;
+                        self.intro_last_frame = now;
+                        self.overlay_dirty = true;
+                        self.toolbar_dirty = true;
+                    }
+                    self.update_intro_hud_layout();
+                }
+                IntroHudAction::Skip => {
+                    self.finish_intro_with_outcome(IntroOutcome::Dismiss, event_loop);
+                    return;
+                }
+                IntroHudAction::StartPointing => {
+                    self.finish_intro_with_outcome(IntroOutcome::StartPointing, event_loop);
+                    return;
+                }
+                IntroHudAction::OpenGuide => {
+                    self.finish_intro_with_outcome(IntroOutcome::OpenGuide, event_loop);
+                    return;
+                }
+                IntroHudAction::RequestPermission => {
+                    platform::request_input_permission();
+                    self.toolbar_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn handle_intro_key_event(
+        &mut self,
+        key_ev: &winit::event::KeyEvent,
+        event_loop: &ActiveEventLoop,
+    ) {
+        use winit::keyboard::{Key, NamedKey};
+        let (sw, sh) = self.logical_screen_size();
+        let now = Instant::now();
+        match &key_ev.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.finish_intro_with_outcome(IntroOutcome::Dismiss, event_loop);
+            }
+            Key::Named(NamedKey::Space) => {
+                let was_finished = self.intro.as_ref().is_some_and(IntroShowcase::is_finished);
+                if was_finished {
+                    if let Some(ref mut intro) = self.intro {
+                        intro.replay(sw, sh, now);
+                        self.intro_hud_last_finished = false;
+                        self.intro_last_frame = now;
+                        self.overlay_dirty = true;
+                        self.toolbar_dirty = true;
+                    }
+                    self.update_intro_hud_layout();
+                } else if let Some(ref mut intro) = self.intro {
+                    intro.toggle_pause();
+                    self.overlay_dirty = true;
+                    self.toolbar_dirty = true;
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.finish_intro_with_outcome(IntroOutcome::StartPointing, event_loop);
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(ref mut intro) = self.intro {
+                    let next = (intro.chapter_index() + 1).min(INTRO_CHAPTERS.len() - 1);
+                    intro.seek_to_chapter(next, sw, sh, now);
+                    self.intro_hud_last_finished = false;
+                    self.intro_last_frame = now;
+                    self.overlay_dirty = true;
+                    self.toolbar_dirty = true;
+                }
+                self.update_intro_hud_layout();
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(ref mut intro) = self.intro {
+                    let prev = intro.chapter_index().saturating_sub(1);
+                    intro.seek_to_chapter(prev, sw, sh, now);
+                    self.intro_hud_last_finished = false;
+                    self.intro_last_frame = now;
+                    self.overlay_dirty = true;
+                    self.toolbar_dirty = true;
+                }
+                self.update_intro_hud_layout();
+            }
+            Key::Character(s) if s.eq_ignore_ascii_case("r") => {
+                if let Some(ref mut intro) = self.intro {
+                    intro.replay(sw, sh, now);
+                    self.intro_hud_last_finished = false;
+                    self.intro_last_frame = now;
+                    self.overlay_dirty = true;
+                    self.toolbar_dirty = true;
+                }
+                self.update_intro_hud_layout();
+            }
+            Key::Character(s) if s.eq_ignore_ascii_case("m") => {
+                if let Some(ref mut intro) = self.intro {
+                    intro.toggle_mute();
+                    self.toolbar_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn toggle(&mut self, event_loop: &ActiveEventLoop) {
+        if self.intro.is_some() {
+            self.finish_intro_with_outcome(IntroOutcome::StartPointing, event_loop);
+            return;
+        }
         if self.active {
             self.deactivate(false);
         } else {
@@ -2228,6 +2867,7 @@ impl TappyApp {
             }
             Command::DeleteBoard(name) => self.delete_board(&name),
             Command::Settings => self.open_settings(event_loop),
+            Command::Intro => self.start_intro(event_loop),
             Command::Type(text) => {
                 self.activate(event_loop);
                 self.typewriter.enqueue_text(&text, Instant::now());
@@ -2479,6 +3119,11 @@ impl TappyApp {
                 InputEvent::KeyPin => {
                     if let Some(ev) = self.typewriter.pin_current(Instant::now()) {
                         self.play_typewriter_audio(ev);
+                        self.overlay_dirty = true;
+                    }
+                }
+                InputEvent::KeySelectAll => {
+                    if self.typewriter.select_all(Instant::now()) {
                         self.overlay_dirty = true;
                     }
                 }
@@ -3292,7 +3937,10 @@ impl TappyApp {
                         }
                     }
                     Key::Character(s) if ctrl && !alt && !meta => {
-                        if s.eq_ignore_ascii_case("z") {
+                        if s.eq_ignore_ascii_case("a") && !shift && self.typewriter.has_typing_strip()
+                        {
+                            self.input_hook.push_event(InputEvent::KeySelectAll);
+                        } else if s.eq_ignore_ascii_case("z") {
                             self.input_hook.push_event(if shift {
                                 InputEvent::Redo
                             } else {
@@ -3324,6 +3972,13 @@ impl TappyApp {
                             if let Some(ev) = ev {
                                 self.input_hook.push_event(ev);
                             }
+                        }
+                    }
+                    Key::Character(s)
+                        if meta && !ctrl && !alt && !shift && s.eq_ignore_ascii_case("a") =>
+                    {
+                        if self.typewriter.has_typing_strip() {
+                            self.input_hook.push_event(InputEvent::KeySelectAll);
                         }
                     }
                     _ => {
@@ -3430,6 +4085,9 @@ impl TappyApp {
                     self.close_settings_window();
                     self.activate(event_loop);
                 }
+                SettingsAction::PlayIntro => {
+                    self.start_intro(event_loop);
+                }
                 SettingsAction::ResetAll => {
                     self.prefs.reset();
                     self.sync_from_preferences();
@@ -3461,6 +4119,8 @@ impl ApplicationHandler for TappyApp {
         self.has_resumed = true;
         if first_resume {
             platform::prepare_for_windows();
+            platform::set_dock_icon_visible(self.prefs.show_dock_icon);
+            self.applied_dock_icon_visible = Some(self.prefs.show_dock_icon);
         }
         if self.tray.is_none() {
             match TrayController::new(&self.prefs) {
@@ -3496,6 +4156,8 @@ impl ApplicationHandler for TappyApp {
             self.handle_sleep_wake(Instant::now());
         } else if let Some(cmd) = self.startup_command.take() {
             self.handle_command(cmd, event_loop);
+        } else if first_resume && !self.prefs.intro_seen {
+            self.start_intro(event_loop);
         } else if first_resume && !self.prefs.tutorial_seen {
             self.open_tutorial(event_loop);
         }
@@ -3569,18 +4231,23 @@ impl ApplicationHandler for TappyApp {
                 // Compositor close (e.g. Hyprland Super+W) hides the overlay like the
                 // toolbar's Exit button instead of being ignored.
                 WindowEvent::CloseRequested => {
-                    if self.active {
+                    if self.intro.is_some() {
+                        self.finish_intro_with_outcome(IntroOutcome::Dismiss, event_loop);
+                    } else if self.active {
                         self.deactivate(true);
                     }
                 }
                 WindowEvent::Occluded(occluded) => {
                     self.overlay_occluded = occluded;
-                    if !occluded && self.active {
+                    if !occluded && (self.active || self.intro.is_some()) {
                         self.overlay_dirty = true;
                         if let Some(ref win) = self.overlay_window {
                             win.request_redraw();
                         }
                     }
+                }
+                WindowEvent::RedrawRequested if self.intro.is_some() => {
+                    self.render_overlay_intro();
                 }
                 WindowEvent::RedrawRequested if self.active => {
                     self.render_overlay();
@@ -3634,15 +4301,30 @@ impl ApplicationHandler for TappyApp {
                         let _ = (scale_factor, &mut inner_size_writer);
                     }
                     self.toolbar_dirty = true;
-                    self.update_toolbar_layout();
+                    if self.intro.is_some() {
+                        self.update_intro_hud_layout();
+                    } else {
+                        self.update_toolbar_layout();
+                    }
                     if let Some(ref tb) = self.toolbar_window {
                         tb.window.request_redraw();
                     }
                 }
                 WindowEvent::CloseRequested => {
-                    if self.active {
+                    if self.intro.is_some() {
+                        self.finish_intro_with_outcome(IntroOutcome::Dismiss, event_loop);
+                    } else if self.active {
                         self.deactivate(true);
                     }
+                }
+                WindowEvent::KeyboardInput {
+                    event: key_ev,
+                    is_synthetic: false,
+                    ..
+                } if self.intro.is_some()
+                    && key_ev.state == winit::event::ElementState::Pressed =>
+                {
+                    self.handle_intro_key_event(&key_ev, event_loop);
                 }
                 WindowEvent::KeyboardInput {
                     event: key_ev,
@@ -3672,6 +4354,9 @@ impl ApplicationHandler for TappyApp {
                     platform::update_wayland_cursor(gx, gy);
                     self.last_cursor = (gx, gy);
                     self.still_since = Instant::now();
+                }
+                WindowEvent::RedrawRequested if self.intro.is_some() && self.toolbar_visible => {
+                    self.render_intro_hud(event_loop);
                 }
                 WindowEvent::RedrawRequested if self.active && self.toolbar_visible => {
                     self.render_toolbar(event_loop);
@@ -3728,11 +4413,37 @@ impl ApplicationHandler for TappyApp {
                     TrayAction::ClearInk => self.clear_all_annotations(),
                     TrayAction::ToggleSound => self.toggle_sound(),
                     TrayAction::ToggleHold => self.set_hold_mode(!self.hold_mode),
+                    TrayAction::ToggleEraser => self.set_eraser(!self.eraser_active),
+                    TrayAction::ToggleClickThrough => self.set_click_through(!self.click_through),
                     TrayAction::ToggleSpotlight => self.set_spotlight(!self.spotlight.enabled),
+                    TrayAction::ToggleSpotlightPin => {
+                        self.set_spotlight_pinned(!self.spotlight.pinned)
+                    }
+                    TrayAction::SetSpotlightShape(shape) => self.set_spotlight_shape(shape),
+                    TrayAction::AddFocusStop => {
+                        self.activate(event_loop);
+                        self.add_focus_stop(None);
+                    }
+                    TrayAction::NextFocusStop => {
+                        self.activate(event_loop);
+                        self.next_focus_stop();
+                    }
+                    TrayAction::PrevFocusStop => {
+                        self.activate(event_loop);
+                        self.prev_focus_stop();
+                    }
+                    TrayAction::ClearFocusStops => self.clear_focus_stops(),
+                    TrayAction::Undo => self.perform_undo(),
+                    TrayAction::Redo => self.perform_redo(),
                     TrayAction::SaveBoard => self.save_board(None),
+                    TrayAction::ExportPng => {
+                        self.pending_export_png = true;
+                    }
+                    TrayAction::PlayIntro => self.start_intro(event_loop),
                     TrayAction::OpenTutorial => self.open_tutorial(event_loop),
                     TrayAction::OpenSettings => self.open_settings(event_loop),
                     TrayAction::Quit => {
+                        self.stop_intro(false);
                         self.deactivate(true);
                         self.last_automation_state = None;
                         Automation::remove_state();
@@ -3801,7 +4512,9 @@ impl ApplicationHandler for TappyApp {
             self.toolbar_window = None;
             self.settings_window = None;
             self.toolbar_ui.thumbs.clear();
+            self.intro_hud_ui.thumbs.clear();
             self.settings_ui.thumbs.clear();
+            self.intro = None;
             self.toolbar_repaint_at = None;
             self.settings_repaint_at = None;
             self.gpu = None;
@@ -3854,7 +4567,14 @@ impl ApplicationHandler for TappyApp {
             }
         }
 
-        let mut pacing = if self.active {
+        let mut pacing = if self.intro.is_some() {
+            let mut p = self.tick_intro(event_loop);
+            // Keep global Esc polling crisp even while intro is paused or on its finale card.
+            if self.intro.is_some() {
+                p.wait_interval = p.wait_interval.min(Duration::from_millis(25));
+            }
+            p
+        } else if self.active {
             self.tick_active(event_loop)
         } else {
             if self.autosave_dirty_since.is_some() {
@@ -3887,6 +4607,7 @@ impl ApplicationHandler for TappyApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.stop_intro(false);
         self.deactivate(true);
         self.last_automation_state = None;
         Automation::remove_state();
@@ -3896,6 +4617,7 @@ impl ApplicationHandler for TappyApp {
 impl Drop for TappyApp {
     fn drop(&mut self) {
         self.input_hook.set_active(false);
+        self.input_hook.set_intro_escape_only(false);
         self.input_hook.set_click_through(false);
         self.input_hook.set_typing_mode(false);
         self.input_hook.set_pass_through_rects(Vec::new());

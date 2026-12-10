@@ -625,6 +625,7 @@ fn interact_key_from_u8(v: u8) -> InteractKey {
 
 struct HookShared {
     active: AtomicBool,
+    intro_escape_only: AtomicBool,
     click_through: AtomicBool,
     typing_mode: AtomicBool,
     keys_pass_through: AtomicBool,
@@ -770,6 +771,7 @@ impl InputHook {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(HookShared {
             active: AtomicBool::new(false),
+            intro_escape_only: AtomicBool::new(false),
             click_through: AtomicBool::new(false),
             typing_mode: AtomicBool::new(false),
             keys_pass_through: AtomicBool::new(false),
@@ -913,6 +915,17 @@ impl InputHook {
             set_high_res_timer(false);
             // Unhook WH_MOUSE_LL / WH_KEYBOARD_LL completely while inactive so Tappy
             // adds zero system-wide input latency and zero idle wakeups in the tray.
+            if !self.shared.intro_escape_only.load(Ordering::SeqCst) {
+                self.stop_hook_thread();
+            }
+        }
+    }
+
+    pub fn set_intro_escape_only(&self, on: bool) {
+        self.shared.intro_escape_only.store(on, Ordering::SeqCst);
+        if on {
+            let _ = self.start_hook_thread();
+        } else if !self.shared.active.load(Ordering::SeqCst) {
             self.stop_hook_thread();
         }
     }
@@ -1051,6 +1064,15 @@ unsafe fn mouse_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     };
     if !shared.active.load(Ordering::Relaxed) {
+        if shared.intro_escape_only.load(Ordering::Relaxed) {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let vk = info.vkCode as u16;
+            let msg = wparam as u32;
+            if vk == VK_ESCAPE && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let _ = shared.tx.send(InputEvent::EscapePressed);
+                return 1;
+            }
+        }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
@@ -1209,6 +1231,15 @@ unsafe fn kbd_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     };
     if !shared.active.load(Ordering::Relaxed) {
+        if shared.intro_escape_only.load(Ordering::Relaxed) {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let vk = info.vkCode as u16;
+            let msg = wparam as u32;
+            if vk == VK_ESCAPE && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let _ = shared.tx.send(InputEvent::EscapePressed);
+                return 1;
+            }
+        }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
@@ -1426,6 +1457,12 @@ unsafe fn kbd_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 st.pending_high_surrogate = None;
                 st.mark_vk_swallowed(vk);
                 let _ = shared.tx.send(InputEvent::KeyBackspace);
+                return true;
+            } else if vk == 0x41 && ctrl && !shift && !alt && !altgr && !win {
+                st.pending_dead_key = None;
+                st.pending_high_surrogate = None;
+                st.mark_vk_swallowed(vk);
+                let _ = shared.tx.send(InputEvent::KeySelectAll);
                 return true;
             } else if vk == VK_PACKET {
                 // Windows Emoji Picker (Win+.), Voice Typing (Win+H), Touch Keyboard, and IMEs

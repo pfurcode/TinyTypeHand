@@ -1,8 +1,28 @@
-# Tappy
+<p align="center">
+  <img src="assets/app_icon.png" alt="Tappy icon" width="88" />
+</p>
 
-**A tiny hand on a stick that points, taps, draws, and types live on your screen.**
+<h1 align="center">Tappy</h1>
+
+<p align="center">
+  <strong>A tiny hand on a stick that points, taps, draws, and types live on your screen.</strong>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/hero-overlay.png" alt="Tappy live overlay with lavender hand pointer, tap ripple, translucent highlighter, smart-shape callout box, mechanical typewriter strip, and floating dark-glass toolbar" width="100%" />
+</p>
 
 Tappy is a cross-platform Rust screen pointer, annotation, and mechanical typewriter overlay inspired by [TinyHand](https://github.com/nilbuild/tinyhand). Built with pure Rust (`winit` + `wgpu` + `egui` + `tray-icon` + `global-hotkey` + `rodio`), it runs natively on **macOS**, **Linux**, and **Windows**.
+
+---
+
+## Spotlight Stage & Focus Stops
+
+Pin a Circle, Reading Slit, or Rounded Box spotlight in place, drop numbered **Focus Stops**, and press `Tab` / `⇧Tab` to glide between them while your pointer stays free to annotate.
+
+<p align="center">
+  <img src="assets/screenshots/spotlight-stage.png" alt="Tappy Spotlight Stage with pinned rounded-box spotlight, numbered focus stops, robot hand pointer, typewriter callout, and open Stage toolbar tray" width="100%" />
+</p>
 
 ---
 

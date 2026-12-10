@@ -38,6 +38,7 @@ pub enum Command {
     LoadBoard(String),
     DeleteBoard(String),
     Settings,
+    Intro,
     Type(String),
 }
 
@@ -150,6 +151,7 @@ impl Command {
             "toggle" => Some(Self::Toggle),
             "clear" => Some(Self::Clear),
             "settings" => Some(Self::Settings),
+            "intro" | "showcase" | "demo" => Some(Self::Intro),
             "undo" => Some(Self::Undo),
             "redo" => Some(Self::Redo),
             "style" => arg
@@ -259,6 +261,7 @@ impl Command {
                 format!("tappy://delete-board/{}", percent_encode(name))
             }
             Self::Settings => "tappy://settings".into(),
+            Self::Intro => "tappy://intro".into(),
             Self::Type(text) => format!("tappy://type/{}", percent_encode(text)),
         }
     }

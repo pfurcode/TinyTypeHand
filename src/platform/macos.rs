@@ -8,9 +8,12 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use objc2::rc::Retained;
+use objc2::AnyThread;
 use objc2_app_kit::{
-    NSColor, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
+    NSApplication, NSApplicationActivationPolicy, NSColor, NSImage, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowSharingType,
 };
+use objc2_foundation::NSData;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -71,6 +74,7 @@ const BTN_LEFT: u8 = 1 << 0;
 const BTN_RIGHT: u8 = 1 << 1;
 const BTN_MIDDLE: u8 = 1 << 2;
 const BTN_OTHER: u8 = 1 << 3;
+const K_VK_ANSI_A: i64 = 0;
 const K_VK_ANSI_S: i64 = 1;
 const K_VK_ANSI_D: i64 = 2;
 const K_VK_ANSI_H: i64 = 4;
@@ -392,6 +396,44 @@ fn ns_window_from_winit(window: &winit::window::Window) -> Option<Retained<NSWin
 
 pub fn prepare_for_windows() {}
 
+fn apply_dock_icon_image(app: &NSApplication) {
+    let data = NSData::with_bytes(crate::platform::APP_ICON_PNG);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
+}
+
+pub fn set_dock_icon_visible(visible: bool) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if visible {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
+    let _ = app.setActivationPolicy(policy);
+    if visible {
+        apply_dock_icon_image(&app);
+    }
+}
+
+pub fn focus_intro_window(window: &winit::window::Window) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+    if let Some(ns_win) = ns_window_from_winit(window) {
+        ns_win.makeKeyAndOrderFront(None);
+    } else {
+        window.focus_window();
+    }
+}
+
 pub fn configure_overlay_window(window: &winit::window::Window) {
     let _ = window.set_cursor_hittest(false);
     if let Some(ns_win) = ns_window_from_winit(window) {
@@ -566,6 +608,7 @@ impl DoubleShiftDetector {
 
 struct TapShared {
     active: AtomicBool,
+    intro_escape_only: AtomicBool,
     shutdown: AtomicBool,
     click_through: AtomicBool,
     typing_mode: AtomicBool,
@@ -681,6 +724,7 @@ impl InputHook {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(TapShared {
             active: AtomicBool::new(false),
+            intro_escape_only: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             click_through: AtomicBool::new(false),
             typing_mode: AtomicBool::new(false),
@@ -829,8 +873,20 @@ impl InputHook {
         }
         let port = *lock_unpoison(&self.shared.tap_port);
         if port != 0 {
+            let want_enabled = active || self.shared.intro_escape_only.load(Ordering::SeqCst);
             unsafe {
-                CGEventTapEnable(port as CFMachPortRef, active);
+                CGEventTapEnable(port as CFMachPortRef, want_enabled);
+            }
+        }
+    }
+
+    pub fn set_intro_escape_only(&self, on: bool) {
+        self.shared.intro_escape_only.store(on, Ordering::SeqCst);
+        let port = *lock_unpoison(&self.shared.tap_port);
+        if port != 0 {
+            let want_enabled = on || self.shared.active.load(Ordering::SeqCst);
+            unsafe {
+                CGEventTapEnable(port as CFMachPortRef, want_enabled);
             }
         }
     }
@@ -946,7 +1002,10 @@ fn tap_callback_inner(
                 let _ = shared.tx.send(InputEvent::InteractUp);
             }
         }
-        if shared.active.load(Ordering::SeqCst) && !shared.shutdown.load(Ordering::SeqCst) {
+        if (shared.active.load(Ordering::SeqCst)
+            || shared.intro_escape_only.load(Ordering::SeqCst))
+            && !shared.shutdown.load(Ordering::SeqCst)
+        {
             let port = *lock_unpoison(&shared.tap_port);
             if port != 0 {
                 if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
@@ -960,7 +1019,18 @@ fn tap_callback_inner(
         return event;
     }
 
-    if event.is_null() || !shared.active.load(Ordering::SeqCst) {
+    if event.is_null() {
+        return event;
+    }
+    if !shared.active.load(Ordering::SeqCst) {
+        if shared.intro_escape_only.load(Ordering::SeqCst) && ev_type == K_CG_EVENT_KEY_DOWN {
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+            if keycode == K_VK_ESCAPE {
+                let _ = shared.tx.send(InputEvent::EscapePressed);
+                return std::ptr::null_mut();
+            }
+        }
         return event;
     }
 
@@ -1067,6 +1137,12 @@ fn tap_callback_inner(
         }
         if keycode == K_VK_DELETE && non_shift_mods == 0 {
             let _ = shared.tx.send(InputEvent::KeyBackspace);
+            return std::ptr::null_mut();
+        }
+        let ctrl_only = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
+            && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+        if keycode == K_VK_ANSI_A && !shift_held && (cmd_only || ctrl_only) {
+            let _ = shared.tx.send(InputEvent::KeySelectAll);
             return std::ptr::null_mut();
         }
         // Allow Option+key international diacritics in typing mode whenever Option is not

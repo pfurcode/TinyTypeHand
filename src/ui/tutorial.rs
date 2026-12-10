@@ -17,6 +17,7 @@ pub enum TutorialAction {
     StartPointing,
     JumpToPointers,
     JumpToPresentation,
+    PlayIntro,
     MarkSeen,
 }
 
@@ -616,6 +617,10 @@ impl TutorialState {
                         .size(13.0)
                         .color(theme::TEXT_SECONDARY),
                     );
+                    ui.add_space(10.0);
+                    if theme::accent_button(ui, "Watch 11s Live Showcase").clicked() {
+                        actions.push(TutorialAction::PlayIntro);
+                    }
                 });
             } else {
                 let text_max = (avail - 76.0 - 16.0).max(160.0);
@@ -639,6 +644,10 @@ impl TutorialState {
                             .size(13.0)
                             .color(theme::TEXT_SECONDARY),
                         );
+                        ui.add_space(10.0);
+                        if theme::accent_button(ui, "Watch 11s Live Showcase").clicked() {
+                            actions.push(TutorialAction::PlayIntro);
+                        }
                     });
                 });
             }
