@@ -1405,6 +1405,8 @@ unsafe fn kbd_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                     0x34 => Some(InputEvent::PickPinnedStyle(3)),
                     0x35 => Some(InputEvent::PickPinnedStyle(4)),
                     0x36 => Some(InputEvent::PickPinnedStyle(5)),
+                    0x37 => Some(InputEvent::PickPinnedStyle(6)),
+                    0x38 => Some(InputEvent::PickPinnedStyle(7)),
                     k if k == VK_OEM_4 => Some(InputEvent::PenWidthStep(-1)),
                     k if k == VK_OEM_6 => Some(InputEvent::PenWidthStep(1)),
                     _ => None,

@@ -16,11 +16,13 @@ const MONITOR_CACHE_TTL: Duration = Duration::from_millis(500);
 const RESERVED_CHECK_CACHE_TTL: Duration = Duration::from_secs(1);
 const RELOAD_REINSTALL_COOLDOWN: Duration = Duration::from_secs(2);
 
+type MonitorCache = Mutex<Option<(Instant, Vec<CachedMonitor>)>>;
+
 static RUNTIME_RULES_INSTALLED: AtomicBool = AtomicBool::new(false);
 static RULES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_RELOAD_REINSTALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static RULE_SYNTAX: OnceLock<RuleSyntax> = OnceLock::new();
-static MONITOR_CACHE: OnceLock<Mutex<Option<(Instant, Vec<CachedMonitor>)>>> = OnceLock::new();
+static MONITOR_CACHE: OnceLock<MonitorCache> = OnceLock::new();
 
 pub fn is_hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
@@ -156,6 +158,7 @@ fn lua_rule_fields(class: &str) -> &'static [(&'static str, &'static str)] {
             ("no_anim", "true"),
             ("no_dim", "true"),
             ("no_initial_focus", "true"),
+            ("move", "\"(monitor_w-window_w)*0.5 monitor_h-window_h-24\""),
             ("opacity", "\"1.0 override 1.0 override\""),
         ],
         SETTINGS_CLASS => &[
@@ -679,7 +682,11 @@ pub fn raise_window_command(syntax: RuleSyntax, class: &str) -> String {
 pub fn focus_window_command(syntax: RuleSyntax, class: &str) -> String {
     let sel = window_selector(class);
     if syntax == RuleSyntax::Lua {
-        format!("dispatch hl.dsp.focus({{ window = \"{sel}\" }})")
+        // Temporarily suppress Hyprland's `cursor.no_warps` during focus so returning focus
+        // to the fullscreen `tappy-overlay` never teleports the user's pointer to screen center.
+        format!(
+            "eval local prev = hl.get_config(\"cursor.no_warps\"); hl.config({{ cursor = {{ no_warps = true }} }}); hl.dispatch(hl.dsp.focus({{ window = \"{sel}\" }})); hl.config({{ cursor = {{ no_warps = prev }} }})"
+        )
     } else {
         format!("dispatch focuswindow {sel}")
     }
@@ -744,6 +751,12 @@ impl HyprWindowState {
             && (self.x - rect.x).abs() <= 2.0
             && (self.y - rect.y).abs() <= 2.0
     }
+
+    pub fn matches_rect(&self, rect: Rect) -> bool {
+        self.matches_origin(rect)
+            && (self.width - rect.width).abs() <= 2.0
+            && (self.height - rect.height).abs() <= 2.0
+    }
 }
 
 pub fn parse_window_state(raw: &str, class: &str) -> Option<HyprWindowState> {
@@ -783,8 +796,20 @@ pub fn raise_window(class: &str) {
 }
 
 pub fn focus_window(class: &str) {
-    if !class.is_empty() {
-        send_all(&[focus_window_command(rule_syntax(), class)]);
+    if class.is_empty() {
+        return;
+    }
+    let syntax = rule_syntax();
+    if syntax == RuleSyntax::Lua {
+        send_all(&[focus_window_command(syntax, class)]);
+        return;
+    }
+    let saved = cursor_position();
+    send_all(&[focus_window_command(syntax, class)]);
+    if let (Some((sx, sy)), Some((nx, ny))) = (saved, cursor_position()) {
+        if (nx - sx).abs() > 2.0 || (ny - sy).abs() > 2.0 {
+            dispatch(&format!("movecursor {} {}", sx.round() as i32, sy.round() as i32));
+        }
     }
 }
 
@@ -914,6 +939,7 @@ mod tests {
         assert!(toolbar.contains("float = true"));
         assert!(toolbar.contains("decorate = false"));
         assert!(toolbar.contains("no_initial_focus = true"));
+        assert!(toolbar.contains("move = \"(monitor_w-window_w)*0.5 monitor_h-window_h-24\""));
         assert!(toolbar.contains("opacity = \"1.0 override 1.0 override\""));
 
         let overlay = lua
@@ -949,7 +975,7 @@ mod tests {
         );
         assert_eq!(
             focus_window_command(RuleSyntax::Lua, "tappy-toolbar"),
-            r#"dispatch hl.dsp.focus({ window = "class:^(tappy-toolbar)$" })"#
+            r#"eval local prev = hl.get_config("cursor.no_warps"); hl.config({ cursor = { no_warps = true } }); hl.dispatch(hl.dsp.focus({ window = "class:^(tappy-toolbar)$" })); hl.config({ cursor = { no_warps = prev } })"#
         );
 
         let legacy = place_window_commands(RuleSyntax::WindowRule, "tappy-overlay", 0, 0, None);
@@ -986,12 +1012,15 @@ mod tests {
         let overlay = parse_window_state(json, "tappy-overlay").unwrap();
         assert_eq!(overlay.floating, Some(true));
         assert!(overlay.matches_origin(Rect::new(2560.0, 480.0, 1920.0, 1080.0)));
+        assert!(overlay.matches_rect(Rect::new(2560.0, 480.0, 1920.0, 1080.0)));
+        assert!(!overlay.matches_rect(Rect::new(2560.0, 480.0, 1920.0, 500.0)));
         assert!(!overlay.matches_origin(Rect::new(0.0, 0.0, 1920.0, 1080.0)));
 
         // Tiled window (`floating: false`) never counts as placed even if coordinates happen to match.
         let toolbar = parse_window_state(json, "tappy-toolbar").unwrap();
         assert_eq!(toolbar.floating, Some(false));
         assert!(!toolbar.matches_origin(Rect::new(2919.0, 1358.0, 818.0, 58.0)));
+        assert!(!toolbar.matches_rect(Rect::new(2919.0, 1358.0, 818.0, 58.0)));
     }
 
     #[test]

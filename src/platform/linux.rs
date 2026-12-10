@@ -262,7 +262,7 @@ pub fn toolbar_window_placed(rect: Rect) -> bool {
         hyprland::reinstall_runtime_window_rules_after_reload();
         return false;
     }
-    state.matches_origin(rect)
+    state.matches_rect(rect)
 }
 
 pub fn set_overlay_click_through(window: &winit::window::Window, click_through: bool) {
@@ -275,7 +275,11 @@ pub fn set_window_capture_excluded(_window: &winit::window::Window, _excluded: b
 
 pub fn set_toolbar_focusable(_window: &winit::window::Window, _focusable: bool) {}
 
-pub fn set_toolbar_click_through(_window: &winit::window::Window, _click_through: bool) {}
+pub fn set_toolbar_click_through(window: &winit::window::Window, click_through: bool) {
+    if is_wayland() {
+        let _ = window.set_cursor_hittest(!click_through);
+    }
+}
 
 pub fn set_high_res_timer(_on: bool) {}
 

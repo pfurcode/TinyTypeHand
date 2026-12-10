@@ -3247,8 +3247,9 @@ fn push_disc(
 
 /// Reusable egui + wgpu window surface for the floating toolbar and Settings windows.
 pub struct EguiWindow {
-    pub window: Arc<Window>,
+    // Drop `surface` before `window` so the GPU swapchain tears down while `wl_surface` is alive.
     surface: wgpu::Surface<'static>,
+    pub window: Arc<Window>,
     config: wgpu::SurfaceConfiguration,
     pub ctx: egui::Context,
     pub state: egui_winit::State,
@@ -4234,44 +4235,55 @@ mod tests {
     use super::*;
     use crate::pointer_style::HandMetrics;
     use image::RgbaImage;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
-    fn test_gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
+    type SharedTestGpu = Mutex<Option<(wgpu::Device, wgpu::Queue)>>;
+
+    fn with_test_gpu_device<F: FnOnce(&wgpu::Device, &wgpu::Queue)>(f: F) {
+        static GPU: OnceLock<SharedTestGpu> = OnceLock::new();
+        let mutex = GPU.get_or_init(|| {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::all(),
+                ..Default::default()
+            });
+            let pair = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+            .and_then(|adapter| {
+                pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("shader-test-device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                            .using_resolution(adapter.limits()),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    },
+                    None,
+                ))
+                .ok()
+            });
+            Mutex::new(pair)
         });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))?;
-        pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("shader-test-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .ok()
+        let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref device, ref queue)) = *guard {
+            f(device, queue);
+        }
     }
 
     #[test]
     fn overlay_wgsl_compiles_without_validation_errors() {
-        let Some((device, _queue)) = test_gpu_device() else {
-            return;
-        };
-
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("overlay-shader-test"),
-            source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
+        with_test_gpu_device(|device, _queue| {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("overlay-shader-test"),
+                source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
+            });
+            let err = pollster::block_on(device.pop_error_scope());
+            assert!(err.is_none(), "WGSL validation error: {err:?}");
         });
-        let err = pollster::block_on(device.pop_error_scope());
-        assert!(err.is_none(), "WGSL validation error: {err:?}");
     }
 
     #[test]
@@ -4473,9 +4485,7 @@ mod tests {
 
     #[test]
     fn build_hand_quads_sets_rod_clip_and_guards_zero_lengths() {
-        let Some((device, _queue)) = test_gpu_device() else {
-            return;
-        };
+        with_test_gpu_device(|device, _queue| {
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("test-tex-layout"),
             entries: &[
@@ -4617,6 +4627,7 @@ mod tests {
         assert!(out
             .iter()
             .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.uv[0].is_finite() && v.uv[1].is_finite()));
+        });
     }
 
     #[test]

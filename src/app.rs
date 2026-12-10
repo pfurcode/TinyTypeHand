@@ -379,6 +379,108 @@ impl WaylandInputState {
     }
 }
 
+/// Resolves whether the overlay window should pass pointer input through to apps underneath.
+/// Evaluated independently of cursor visibility so `interact_keeps_hand` still toggles and
+/// restores Wayland pass-through cleanly.
+fn resolve_overlay_click_through(
+    click_through: bool,
+    normal_cursor: bool,
+    interacting: bool,
+) -> bool {
+    click_through || normal_cursor || interacting
+}
+
+/// Maps a pressed Wayland logical key + modifier state into an `InputEvent` (if it is a command
+/// or navigation key rather than plain printable text). Kept pure for unit testing and cross-OS
+/// shortcut parity with Windows and macOS.
+#[cfg(any(target_os = "linux", test))]
+fn wayland_key_to_input_event(
+    logical_key: &winit::keyboard::Key,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    shift: bool,
+    has_typing_strip: bool,
+    has_focus_stops: bool,
+) -> Option<InputEvent> {
+    use winit::keyboard::{Key, NamedKey};
+
+    match logical_key {
+        Key::Named(NamedKey::Escape) => Some(InputEvent::EscapePressed),
+        Key::Named(NamedKey::Backspace) => {
+            if ctrl && !alt && !meta {
+                Some(InputEvent::ClearAll)
+            } else if !ctrl && !alt && !meta {
+                Some(InputEvent::KeyBackspace)
+            } else {
+                None
+            }
+        }
+        Key::Named(NamedKey::Enter) => {
+            if !alt && !meta && (shift || ctrl) {
+                Some(InputEvent::KeyPin)
+            } else if !ctrl && !alt && !meta {
+                Some(InputEvent::KeyEnter)
+            } else {
+                None
+            }
+        }
+        Key::Named(NamedKey::Tab) if !ctrl && !alt && !meta => {
+            if !has_typing_strip && has_focus_stops {
+                Some(if shift {
+                    InputEvent::PrevFocusStop
+                } else {
+                    InputEvent::NextFocusStop
+                })
+            } else {
+                None
+            }
+        }
+        Key::Character(s) if ctrl && !alt && !meta => {
+            if s.eq_ignore_ascii_case("a") && !shift && has_typing_strip {
+                Some(InputEvent::KeySelectAll)
+            } else if s.eq_ignore_ascii_case("z") {
+                Some(if shift {
+                    InputEvent::Redo
+                } else {
+                    InputEvent::Undo
+                })
+            } else if s.eq_ignore_ascii_case("y") {
+                Some(InputEvent::Redo)
+            } else if s.eq_ignore_ascii_case("s") && !shift {
+                Some(InputEvent::SaveBoard)
+            } else if !shift {
+                match s.to_ascii_lowercase().as_str() {
+                    "l" => Some(InputEvent::ToggleSpotlight),
+                    "h" => Some(InputEvent::ToggleHighlighter),
+                    "p" => Some(InputEvent::ToggleHold),
+                    "e" => Some(InputEvent::ToggleEraser),
+                    "k" => Some(InputEvent::PinSpotlight),
+                    "g" => Some(InputEvent::CycleSpotlightShape),
+                    "d" => Some(InputEvent::AddFocusStop),
+                    "1" => Some(InputEvent::PickPinnedStyle(0)),
+                    "2" => Some(InputEvent::PickPinnedStyle(1)),
+                    "3" => Some(InputEvent::PickPinnedStyle(2)),
+                    "4" => Some(InputEvent::PickPinnedStyle(3)),
+                    "5" => Some(InputEvent::PickPinnedStyle(4)),
+                    "6" => Some(InputEvent::PickPinnedStyle(5)),
+                    "7" => Some(InputEvent::PickPinnedStyle(6)),
+                    "8" => Some(InputEvent::PickPinnedStyle(7)),
+                    "[" => Some(InputEvent::PenWidthStep(-1)),
+                    "]" => Some(InputEvent::PenWidthStep(1)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Key::Character(s) if meta && !ctrl && !alt && !shift && s.eq_ignore_ascii_case("a") => {
+            has_typing_strip.then_some(InputEvent::KeySelectAll)
+        }
+        _ => None,
+    }
+}
+
 fn screen_key(frame: Rect) -> (i32, i32, i32, i32) {
     (
         frame.x.round() as i32,
@@ -444,6 +546,8 @@ pub struct TappyApp {
     active: bool,
     click_through: bool,
     normal_cursor: bool,
+    overlay_click_through_applied: Option<bool>,
+    toolbar_click_through_applied: Option<bool>,
     down_point: Option<Point>,
     stroke_last_moved: Instant,
     stroke_last_point: Option<Point>,
@@ -575,6 +679,8 @@ impl TappyApp {
             active: false,
             click_through: false,
             normal_cursor: false,
+            overlay_click_through_applied: None,
+            toolbar_click_through_applied: None,
             down_point: None,
             stroke_last_moved: now,
             stroke_last_point: None,
@@ -1099,15 +1205,17 @@ impl TappyApp {
                     win.set_visible(true);
                     platform::configure_overlay_window(win);
                     platform::position_overlay_window(win, self.current_screen.frame);
-                    platform::set_overlay_click_through(
-                        win,
-                        self.click_through || self.normal_cursor,
-                    );
                     if platform::is_wayland() {
                         win.set_cursor_visible(self.normal_cursor || self.click_through);
                     }
                     win.request_redraw();
                 }
+                self.overlay_click_through_applied = None;
+                self.apply_overlay_click_through(resolve_overlay_click_through(
+                    self.click_through,
+                    self.normal_cursor,
+                    false,
+                ));
                 self.arm_hyprland_overlay_sync(true);
                 if was_toolbar_visible {
                     if platform::is_wayland() {
@@ -1125,6 +1233,7 @@ impl TappyApp {
                         );
                         tb.window.request_redraw();
                     }
+                    self.toolbar_click_through_applied = None;
                 }
                 self.input_hook.set_active(true);
                 if !self.normal_cursor {
@@ -1478,15 +1587,47 @@ impl TappyApp {
     }
 
     fn destroy_overlay_window(&mut self) {
+        if self.overlay_renderer.is_some() {
+            if let Some(ref gpu) = self.gpu {
+                gpu.device.poll(wgpu::Maintain::Wait);
+            }
+        }
         // Drop `OverlayRenderer` (and its `wgpu::Surface`) BEFORE dropping the `winit::Window`
         // so the Vulkan/EGL surface is always destroyed while the underlying `wl_surface` is alive.
         self.overlay_renderer = None;
         self.overlay_window = None;
+        self.overlay_click_through_applied = None;
         #[cfg(target_os = "linux")]
         {
             self.overlay_place_retries = 0;
             self.overlay_needs_focus = false;
             self.next_overlay_place_check = None;
+        }
+    }
+
+    fn apply_overlay_click_through(&mut self, click_through: bool) {
+        if self.overlay_click_through_applied == Some(click_through) {
+            return;
+        }
+        self.overlay_click_through_applied = Some(click_through);
+        if let Some(ref win) = self.overlay_window {
+            platform::set_overlay_click_through(win, click_through);
+            if platform::is_wayland() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn apply_toolbar_click_through(&mut self, click_through: bool) {
+        if self.toolbar_click_through_applied == Some(click_through) {
+            return;
+        }
+        self.toolbar_click_through_applied = Some(click_through);
+        if let Some(ref tb) = self.toolbar_window {
+            platform::set_toolbar_click_through(&tb.window, click_through);
+            if platform::is_wayland() {
+                tb.window.request_redraw();
+            }
         }
     }
 
@@ -1497,8 +1638,12 @@ impl TappyApp {
             }
             platform::set_toolbar_click_through(&tb.window, true);
             platform::release_hidden_window_input(&tb.window);
+            if let Some(ref gpu) = self.gpu {
+                gpu.device.poll(wgpu::Maintain::Wait);
+            }
         }
         self.toolbar_window = None;
+        self.toolbar_click_through_applied = None;
         // Clear egui TextureHandles bound to the dropped EguiWindow's Context so recreating the
         // toolbar re-uploads thumbnails cleanly.
         self.toolbar_ui.thumbs.clear();
@@ -1523,6 +1668,11 @@ impl TappyApp {
     fn close_settings_window(&mut self) {
         if platform::is_wayland() {
             // `set_visible(false)` is a no-op on Wayland; destroy the surface to unmap it cleanly.
+            if self.settings_window.is_some() {
+                if let Some(ref gpu) = self.gpu {
+                    gpu.device.poll(wgpu::Maintain::Wait);
+                }
+            }
             self.settings_window = None;
             self.settings_ui.thumbs.clear();
         } else if let Some(ref sw) = self.settings_window {
@@ -1709,6 +1859,7 @@ impl TappyApp {
             }
         }
         self.overlay_window = Some(win);
+        self.overlay_click_through_applied = None;
         self.refresh_target_frame_period();
     }
 
@@ -1717,20 +1868,29 @@ impl TappyApp {
             return;
         }
         let Some(ref gpu) = self.gpu else { return };
-        let tb_state = self.toolbar_state();
         let work = platform::active_work_area(self.current_screen);
         let coord_scale = self.coord_scale();
-        let max_tb_w = ((work.width / coord_scale) as f32 - 16.0).max(320.0);
-        let [tw, th] = self
-            .toolbar_ui
-            .desired_size_for_viewport(&self.prefs, &tb_state, max_tb_w);
+        let [tw, th] = if let Some(ref intro) = self.intro {
+            let snap = intro.hud_snapshot();
+            let has_perm = platform::has_input_permission();
+            let max_w = ((work.width / coord_scale) as f32 - 24.0).max(360.0);
+            self.intro_hud_ui
+                .desired_size_for_viewport(&snap, has_perm, max_w)
+        } else {
+            let tb_state = self.toolbar_state();
+            let max_tb_w = ((work.width / coord_scale) as f32 - 16.0).max(320.0);
+            self.toolbar_ui
+                .desired_size_for_viewport(&self.prefs, &tb_state, max_tb_w)
+        };
         let rect = compute_toolbar_rect_scaled(work, tw as f64, th as f64, coord_scale);
 
         let attrs = WindowAttributes::default()
             .with_title("Tappy Toolbar")
             .with_decorations(false)
             .with_transparent(true)
-            .with_resizable(false)
+            // On Wayland, `with_resizable(false)` locks `xdg_toplevel` min_size == max_size to the
+            // initial dimensions, preventing trays, toasts, and the Intro HUD from resizing.
+            .with_resizable(platform::is_wayland())
             .with_visible(false)
             .with_active(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
@@ -1789,10 +1949,15 @@ impl TappyApp {
             );
             self.toolbar_rect = rect;
             self.toolbar_window = Some(egui_win);
+            self.toolbar_click_through_applied = None;
         }
     }
 
     fn update_toolbar_layout(&mut self) {
+        if self.intro.is_some() {
+            self.update_intro_hud_layout();
+            return;
+        }
         let tb_state = self.toolbar_state();
         let work = platform::active_work_area(self.current_screen);
         let coord_scale = self.coord_scale();
@@ -1969,12 +2134,13 @@ impl TappyApp {
             win.set_visible(true);
             platform::configure_overlay_window(win);
             platform::position_overlay_window(win, self.current_screen.frame);
-            platform::set_overlay_click_through(win, false);
             if platform::is_wayland() {
                 win.set_cursor_visible(false);
             }
             win.request_redraw();
         }
+        self.overlay_click_through_applied = None;
+        self.apply_overlay_click_through(false);
         self.arm_hyprland_overlay_sync(true);
         self.raise_toolbar_above_overlay_if_visible();
 
@@ -1994,6 +2160,9 @@ impl TappyApp {
     }
 
     fn deactivate(&mut self, clear_ink: bool) {
+        if self.intro.is_some() {
+            self.stop_intro(true);
+        }
         let should_preserve = self.should_preserve_annotations();
         if !self.active {
             if should_preserve {
@@ -2086,7 +2255,6 @@ impl TappyApp {
             platform::hyprland::ensure_runtime_window_rules();
         }
         self.ensure_overlay_window(event_loop);
-        self.ensure_toolbar_window(event_loop);
 
         let (cx, cy) = platform::cursor_position();
         let screen = platform::active_screen_for_cursor(cx, cy);
@@ -2117,6 +2285,10 @@ impl TappyApp {
         self.overlay_dirty = true;
         self.toolbar_dirty = true;
 
+        // Create the toolbar window after `self.intro` is initialized so it spawns at the
+        // exact Intro HUD dimensions right from frame 0.
+        self.ensure_toolbar_window(event_loop);
+
         // Show fullscreen overlay as click-through so the user's real OS cursor stays free.
         if let Some(ref win) = self.overlay_window {
             #[cfg(not(target_os = "windows"))]
@@ -2130,12 +2302,13 @@ impl TappyApp {
             win.set_visible(true);
             platform::configure_overlay_window(win);
             platform::position_overlay_window(win, screen.frame);
-            platform::set_overlay_click_through(win, true);
             if platform::is_wayland() {
                 win.set_cursor_visible(true);
             }
             win.request_redraw();
         }
+        self.overlay_click_through_applied = None;
+        self.apply_overlay_click_through(true);
 
         // Size & show the bottom-center floating Cinema HUD (interactive + focusable for Esc/Space).
         self.update_intro_hud_layout();
@@ -2143,7 +2316,6 @@ impl TappyApp {
         self.toolbar_focusable = true;
         if let Some(ref tb) = self.toolbar_window {
             platform::set_toolbar_focusable(&tb.window, true);
-            platform::set_toolbar_click_through(&tb.window, false);
             tb.window.set_visible(true);
             platform::configure_toolbar_window(&tb.window);
             #[cfg(target_os = "macos")]
@@ -2158,6 +2330,8 @@ impl TappyApp {
             platform::focus_intro_window(&tb.window);
             tb.window.request_redraw();
         }
+        self.toolbar_click_through_applied = None;
+        self.apply_toolbar_click_through(false);
         while self.input_hook.try_recv().is_some() {}
         if self.input_hook.install() {
             self.input_hook.set_intro_escape_only(true);
@@ -2526,8 +2700,20 @@ impl TappyApp {
                     if let Some(ref tb) = self.toolbar_window {
                         platform::position_toolbar_window(&tb.window, self.toolbar_rect);
                     }
-                    self.next_toolbar_place_check = now.checked_add(PLACE_RETRY_INTERVAL);
+                    let next = now.checked_add(PLACE_RETRY_INTERVAL);
+                    self.next_toolbar_place_check = next;
+                    if let Some(next_at) = next {
+                        self.toolbar_repaint_at = Some(match self.toolbar_repaint_at {
+                            Some(cur) if cur < next_at => cur,
+                            _ => next_at,
+                        });
+                    }
                 }
+            } else if let Some(next_at) = self.next_toolbar_place_check {
+                self.toolbar_repaint_at = Some(match self.toolbar_repaint_at {
+                    Some(cur) if cur < next_at => cur,
+                    _ => next_at,
+                });
             }
         }
 
@@ -2696,9 +2882,13 @@ impl TappyApp {
         }
         self.click_through = on;
         self.input_hook.set_click_through(on);
+        let interacting = platform::interact_modifier_held(self.prefs.interact_key);
+        let desired_ct = resolve_overlay_click_through(on, self.normal_cursor, interacting);
+        self.apply_overlay_click_through(desired_ct);
         if let Some(ref win) = self.overlay_window {
-            let interacting = platform::interact_modifier_held(self.prefs.interact_key);
-            platform::set_overlay_click_through(win, on || self.normal_cursor || interacting);
+            if platform::is_wayland() {
+                win.set_cursor_visible(self.normal_cursor || on);
+            }
         }
         if on {
             self.release_drag();
@@ -3307,6 +3497,12 @@ impl TappyApp {
                 .contains(cx, cy)
             });
         let any_tray_open = self.any_toolbar_tray_open();
+        if near_toolbar && self.prefs.show_toolbar && !self.ink.is_drawing() {
+            let linger = now + Duration::from_millis(650);
+            if linger > self.toolbar_reveal_until {
+                self.toolbar_reveal_until = linger;
+            }
+        }
         let should_show_toolbar = needs_perm
             || (self.prefs.show_toolbar
                 && !self.ink.is_drawing()
@@ -3330,12 +3526,14 @@ impl TappyApp {
                         );
                         tb.window.request_redraw();
                     }
+                    self.toolbar_click_through_applied = None;
                 } else {
                     self.destroy_toolbar_window(true);
                 }
             } else if let Some(ref tb) = self.toolbar_window {
                 if !should_show_toolbar {
                     platform::set_toolbar_click_through(&tb.window, true);
+                    self.toolbar_click_through_applied = Some(true);
                 }
                 tb.window.set_visible(should_show_toolbar);
                 if !should_show_toolbar {
@@ -3343,6 +3541,7 @@ impl TappyApp {
                 }
                 if should_show_toolbar {
                     platform::configure_toolbar_window(&tb.window);
+                    self.toolbar_click_through_applied = None;
                     platform::position_toolbar_window(&tb.window, self.toolbar_rect);
                     self.toolbar_place_retries = TOOLBAR_PLACE_RETRIES;
                     self.next_toolbar_place_check = None;
@@ -3380,11 +3579,9 @@ impl TappyApp {
             self.raise_toolbar_above_overlay_if_visible();
         }
         self.was_over_toolbar = over_toolbar;
-        if let Some(ref tb) = self.toolbar_window {
-            // Keep transparent corners/margins of the toolbar HWND click-through on Windows so
-            // the classic arrow cursor ONLY appears directly on the dark pill / open tray.
-            platform::set_toolbar_click_through(&tb.window, !over_toolbar && !want_toolbar_focus);
-        }
+        // Keep transparent corners/margins/toast area of the toolbar click-through on Windows and
+        // Wayland so clicks only hit the dark pill / open tray.
+        self.apply_toolbar_click_through(!over_toolbar && !want_toolbar_focus);
         let want_normal = !self.ink.is_drawing()
             && (over_toolbar
                 || over_system_bar
@@ -3398,13 +3595,9 @@ impl TappyApp {
                 platform::hide_cursor();
             }
             if let Some(ref win) = self.overlay_window {
-                platform::set_overlay_click_through(
-                    win,
-                    self.click_through || want_normal || interacting,
-                );
                 if platform::is_wayland() {
                     win.set_cursor_visible(want_normal || self.click_through);
-                    // Request a redraw so the updated Wayland input region commits immediately.
+                    // Request a redraw so the updated Wayland cursor visibility commits immediately.
                     win.request_redraw();
                 }
             }
@@ -3414,6 +3607,11 @@ impl TappyApp {
             self.last_cursor_reassert = now;
             platform::reassert_cursor_hidden();
         }
+        // Always sync overlay click-through independently of `want_normal` so `interact_keeps_hand`
+        // properly toggles and restores Wayland input pass-through when holding/releasing Alt/etc.
+        let desired_overlay_ct =
+            resolve_overlay_click_through(self.click_through, self.normal_cursor, interacting);
+        self.apply_overlay_click_through(desired_overlay_ct);
 
         let busy = self.is_busy(now);
         // Only hold Windows 1ms high-res timer while actively animating and visible (never when
@@ -3668,13 +3866,10 @@ impl TappyApp {
         let repaint_delay = tb.render_with_delay(gpu, |ctx| {
             actions = ui.draw(ctx, prefs, assets, &tb_state);
         });
+        let min_delay = self.target_frame_period();
         match repaint_delay {
-            Some(d) if d.is_zero() => {
-                self.toolbar_dirty = true;
-                self.toolbar_repaint_at = None;
-            }
             Some(d) => {
-                self.toolbar_repaint_at = Instant::now().checked_add(d);
+                self.toolbar_repaint_at = Instant::now().checked_add(d.max(min_delay));
             }
             None => {
                 self.toolbar_repaint_at = None;
@@ -3790,7 +3985,6 @@ impl TappyApp {
     #[cfg(target_os = "linux")]
     fn handle_wayland_overlay_event(&mut self, event: &WindowEvent) {
         use winit::event::{ElementState, MouseButton};
-        use winit::keyboard::{Key, NamedKey};
 
         match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -3817,6 +4011,9 @@ impl TappyApp {
                 self.wayland_input.reset_on_focus_loss();
                 platform::update_wayland_modifiers(false, false, false, false);
                 self.release_drag();
+                let desired_ct =
+                    resolve_overlay_click_through(self.click_through, self.normal_cursor, false);
+                self.apply_overlay_click_through(desired_ct);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (gx, gy) = self.last_cursor;
@@ -3878,10 +4075,9 @@ impl TappyApp {
                 // Hold Interact key temporarily passes clicks through on Wayland.
                 if !self.click_through {
                     let interact = platform::interact_modifier_held(self.prefs.interact_key);
-                    if let Some(ref win) = self.overlay_window {
-                        platform::set_overlay_click_through(win, self.normal_cursor || interact);
-                        win.request_redraw();
-                    }
+                    let desired_ct =
+                        resolve_overlay_click_through(false, self.normal_cursor, interact);
+                    self.apply_overlay_click_through(desired_ct);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -3907,88 +4103,23 @@ impl TappyApp {
                 let meta = self.wayland_input.modifiers.super_key();
                 let shift = self.wayland_input.modifiers.shift_key();
 
-                match &key_ev.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        self.input_hook.push_event(InputEvent::EscapePressed);
-                    }
-                    Key::Named(NamedKey::Backspace) => {
-                        if ctrl && shift {
-                            self.input_hook.push_event(InputEvent::ClearAll);
-                        } else {
-                            self.input_hook.push_event(InputEvent::KeyBackspace);
-                        }
-                    }
-                    Key::Named(NamedKey::Enter) => {
-                        if shift {
-                            self.input_hook.push_event(InputEvent::KeyPin);
-                        } else {
-                            self.input_hook.push_event(InputEvent::KeyEnter);
-                        }
-                    }
-                    Key::Named(NamedKey::Tab) if !ctrl && !alt && !meta => {
-                        if !self.typewriter.has_typing_strip()
-                            && !self.spotlight.stops().is_empty()
-                        {
-                            self.input_hook.push_event(if shift {
-                                InputEvent::PrevFocusStop
-                            } else {
-                                InputEvent::NextFocusStop
-                            });
-                        }
-                    }
-                    Key::Character(s) if ctrl && !alt && !meta => {
-                        if s.eq_ignore_ascii_case("a") && !shift && self.typewriter.has_typing_strip()
-                        {
-                            self.input_hook.push_event(InputEvent::KeySelectAll);
-                        } else if s.eq_ignore_ascii_case("z") {
-                            self.input_hook.push_event(if shift {
-                                InputEvent::Redo
-                            } else {
-                                InputEvent::Undo
-                            });
-                        } else if s.eq_ignore_ascii_case("y") {
-                            self.input_hook.push_event(InputEvent::Redo);
-                        } else if s.eq_ignore_ascii_case("s") {
-                            self.input_hook.push_event(InputEvent::SaveBoard);
-                        } else if !shift {
-                            let ev = match s.to_ascii_lowercase().as_str() {
-                                "l" => Some(InputEvent::ToggleSpotlight),
-                                "h" => Some(InputEvent::ToggleHighlighter),
-                                "p" => Some(InputEvent::ToggleHold),
-                                "e" => Some(InputEvent::ToggleEraser),
-                                "k" => Some(InputEvent::PinSpotlight),
-                                "g" => Some(InputEvent::CycleSpotlightShape),
-                                "d" => Some(InputEvent::AddFocusStop),
-                                "1" => Some(InputEvent::PickPinnedStyle(0)),
-                                "2" => Some(InputEvent::PickPinnedStyle(1)),
-                                "3" => Some(InputEvent::PickPinnedStyle(2)),
-                                "4" => Some(InputEvent::PickPinnedStyle(3)),
-                                "5" => Some(InputEvent::PickPinnedStyle(4)),
-                                "6" => Some(InputEvent::PickPinnedStyle(5)),
-                                "[" => Some(InputEvent::PenWidthStep(-1)),
-                                "]" => Some(InputEvent::PenWidthStep(1)),
-                                _ => None,
-                            };
-                            if let Some(ev) = ev {
-                                self.input_hook.push_event(ev);
-                            }
-                        }
-                    }
-                    Key::Character(s)
-                        if meta && !ctrl && !alt && !shift && s.eq_ignore_ascii_case("a") =>
-                    {
-                        if self.typewriter.has_typing_strip() {
-                            self.input_hook.push_event(InputEvent::KeySelectAll);
-                        }
-                    }
-                    _ => {
-                        if !ctrl && !alt && !meta {
-                            if let Some(ref txt) = key_ev.text {
-                                for ch in txt.chars() {
-                                    if !ch.is_control() {
-                                        self.input_hook.push_event(InputEvent::KeyChar(ch));
-                                    }
-                                }
+                let has_typing = self.typewriter.has_typing_strip();
+                let has_stops = !self.spotlight.stops().is_empty();
+                if let Some(ev) = wayland_key_to_input_event(
+                    &key_ev.logical_key,
+                    ctrl,
+                    alt,
+                    meta,
+                    shift,
+                    has_typing,
+                    has_stops,
+                ) {
+                    self.input_hook.push_event(ev);
+                } else if !ctrl && !alt && !meta {
+                    if let Some(ref txt) = key_ev.text {
+                        for ch in txt.chars() {
+                            if !ch.is_control() {
+                                self.input_hook.push_event(InputEvent::KeyChar(ch));
                             }
                         }
                     }
@@ -4609,6 +4740,12 @@ impl ApplicationHandler for TappyApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.stop_intro(false);
         self.deactivate(true);
+        self.close_settings_window();
+        self.destroy_toolbar_window(false);
+        self.destroy_overlay_window();
+        // Drop wgpu Device/Instance (including EGL/Wayland display handles) before `event_loop`
+        // closes `wl_display` when `run_app` returns, avoiding a Wayland shutdown SIGSEGV.
+        self.gpu = None;
         self.last_automation_state = None;
         Automation::remove_state();
     }
@@ -4931,5 +5068,150 @@ mod tests {
         // A single Shift tap right after regaining focus must NOT combine with the pre-focus-loss tap.
         assert!(!wl.double_shift.on_shift_change(true, false, t0 + Duration::from_millis(100)));
         assert!(!wl.double_shift.on_shift_change(false, false, t0 + Duration::from_millis(140)));
+    }
+
+    #[test]
+    fn overlay_click_through_tracks_interact_independently_of_normal_cursor() {
+        // When `interact_keeps_hand` is enabled, `normal_cursor` stays false while holding Alt,
+        // yet overlay click-through must still turn on and turn back off cleanly.
+        assert!(!resolve_overlay_click_through(false, false, false));
+        assert!(resolve_overlay_click_through(false, false, true));
+        assert!(resolve_overlay_click_through(true, false, false));
+        assert!(resolve_overlay_click_through(false, true, false));
+    }
+
+    #[test]
+    fn wayland_key_mapping_matches_cross_platform_shortcuts() {
+        use winit::keyboard::{Key, NamedKey};
+
+        // Ctrl+Backspace and Ctrl+Shift+Backspace both clear all; plain Backspace deletes char.
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Backspace),
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(InputEvent::ClearAll)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Backspace),
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(InputEvent::ClearAll)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Backspace),
+                false,
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            Some(InputEvent::KeyBackspace)
+        );
+
+        // Both Shift+Enter and Ctrl+Enter pin a typewriter strip; plain Enter inserts newline.
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Enter),
+                false,
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
+            Some(InputEvent::KeyPin)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Enter),
+                true,
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            Some(InputEvent::KeyPin)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Enter),
+                false,
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            Some(InputEvent::KeyEnter)
+        );
+
+        // Pinned style shortcuts cover all 8 slots (`Ctrl+1` .. `Ctrl+8`).
+        for (digit, idx) in [("1", 0), ("6", 5), ("7", 6), ("8", 7)] {
+            assert_eq!(
+                wayland_key_to_input_event(
+                    &Key::Character(digit.into()),
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false
+                ),
+                Some(InputEvent::PickPinnedStyle(idx))
+            );
+        }
+
+        // Tab glides between Focus Stops only when not actively typing and stops exist.
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Tab),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            Some(InputEvent::NextFocusStop)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Tab),
+                false,
+                false,
+                false,
+                true,
+                false,
+                true
+            ),
+            Some(InputEvent::PrevFocusStop)
+        );
+        assert_eq!(
+            wayland_key_to_input_event(
+                &Key::Named(NamedKey::Tab),
+                false,
+                false,
+                false,
+                false,
+                true,
+                true
+            ),
+            None
+        );
     }
 }
